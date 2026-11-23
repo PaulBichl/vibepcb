@@ -118,30 +118,43 @@ def parse_offer(data: dict[str, Any]) -> Offer | None:
     )
 
 
-def fetch(lcsc: str) -> Offer | None:
-    """LCSC's terms for a part (cached for a day), None if unknown or offline."""
+def detail(lcsc: str) -> dict[str, Any] | None:
+    """LCSC's product-detail response for a part (cached for a day), None if unknown or offline."""
     if not _LCSC.match(lcsc):
         return None
     cache = CACHE / f"{lcsc}.json"
     try:
         if time.time() - cache.stat().st_mtime < CACHE_MAX_AGE_S:
-            return parse_offer(json.loads(cache.read_text(encoding="utf-8")))
+            cached: dict[str, Any] = json.loads(cache.read_text(encoding="utf-8"))
+            return cached
     except (OSError, ValueError):
         pass
     request = urllib.request.Request(API.format(lcsc), headers={"User-Agent": "Mozilla/5.0"})
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
-            data = json.loads(response.read().decode("utf-8"))
+            data: dict[str, Any] = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError):
         return None
-    offer = parse_offer(data)
-    if offer is not None:
+    if isinstance(data.get("result"), dict):
         try:
             CACHE.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(data), encoding="utf-8")
         except OSError:
             pass
-    return offer
+    return data
+
+
+def fetch(lcsc: str) -> Offer | None:
+    """LCSC's terms for a part (cached for a day), None if unknown or offline."""
+    data = detail(lcsc)
+    return None if data is None else parse_offer(data)
+
+
+def package(lcsc: str) -> str:
+    """LCSC's package name of a part (``encapStandard``: ``SOT-23-5``, ``SOIC-8``), "" if unknown / offline."""
+    data = detail(lcsc)
+    result = data.get("result") if data else None
+    return str(result.get("encapStandard") or "") if isinstance(result, dict) else ""
 
 
 def buy_quantity(need: int, offer: Offer) -> int:

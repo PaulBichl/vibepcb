@@ -121,6 +121,7 @@ docstring of `cli.py` doubles as `--help` text.
 | `check <board> [--strict] [--quiet]` | `kicad-cli sch erc`, `kicad-cli pcb drc` (refills zones, saves the board), post-fill loop, sharp-corner, unlabelled-connector and test-point checks (`testpoints.py`, `[testpoints]` in `vibepcb.toml`), split crossings (warning: a track crossing the edge of a region pour on the layer next to it); prints the summary, writes it to `check.txt`, exports `board.svg`; then circuit verification (section 8.3: sims, required sims, netlist and placement checks, `findings.toml`); `--strict` makes its issues errors | `out/<board>/check.txt`, `board.svg`, `.work/reports/`, modifies the KiCad PCB | 1 if ERC errors, DRC errors or sharp corners (strict: or a verification issue; test points with `severity = "error"`) |
 | `bringup <board>` | `bringup.collect` on the finished KiCad project (+ the circuit JSON for pin names): `fab/<board>-bringup.md` and `fab/<board>-pins.h` (section 9a); `fab` calls it too | `out/<board>/fab/` | 0 |
 | `assembly <board>` | assembly drawings for hand soldering from the checked board (section 9b): `fab/<board>-assembly.pdf` + `.html`; warns (does not refuse) when the last `check` did not pass on this board; `fab` calls it too | `out/<board>/fab/`, page SVGs in `.work/assembly/` | 1 without a KiCad board |
+| `guide init\|build\|grid <folder>` | assembly guide without a KiCad board (section 9c): `init` writes `assembly.toml` from the files it finds (LCSC package lookup for unknown footprints, `--offline` without), `build` -> `guide/<name>-assembly.pdf` + `.html`, `check.txt`, `check/side-*.png` + `marks-*.png`; `grid` -> `check/grid-<side>.png` (mm grid over the picture) | `<folder>/assembly.toml`, `<folder>/guide/` | build: 1 while `assembly.toml` has errors (no PDF / HTML then, check images still) |
 | `review <board> [--run \| --merge]` | reviewer-agent package in `out/<board>/.work/review/` (`review.write_package`: parts with pins / nets, BOM fields, netlist, intent, sim decks, `layout.md` (`layoutdoc`: bottom-side chips first, pin sides, serving parts, regulator loops), `board.png`, `PROMPT.md`, answer template `review.toml`, one item per checklist item of `rules/review-checklists.toml`, `[bottom]` items per bottom-side chip); `--run` starts `$VIBEPCB_REVIEWER` (default `claude -p --agent pcb-reviewer`, a new session) and merges; `--merge` validates and records answers written another way (section 8.3) | `out/<board>/.work/review/`; on merge `boards/<board>/review.toml`, `findings.toml` | 1 if the reviewer fails or its answers are invalid |
 | `part fetch <MPN> [--manufacturer M] [--datasheet URL\|FILE]` | distributor lookup, datasheet download (+ `datasheet.txt`), spec skeleton (section 14) | `parts/<MPN>.toml`, `~/.cache/vibepcb/parts/` | 1 if not found / ambiguous |
 | `part build\|check\|all <MPN> [--standard NAME]` | spec + standard -> symbol, footprint, STEP (CadQuery), previews; `check` / `all` also write `check.txt` | `out/parts/<MPN>/` | 1 on check errors |
@@ -655,6 +656,41 @@ the checked `out/<board>/kicad/<board>.kicad_pcb`:
   +10 %.
 - **PDF**: one SVG per page (`.work/assembly/page-NNN.svg`), joined by `rsvg-convert -f pdf` (multi-page).
 
+### 9c. Assembly guide without a KiCad board (`output/assembly_kit.py`, `packages.py`, `images.py`)
+
+`pcb guide` feeds the same `Assembly` / drawing code from a *kit* folder: BOM, pick-and-place, gerbers, renders,
+schematic from any EDA tool, tied together by `assembly.toml` (format: the module docstring). Agent workflow:
+`.claude/skills/assembly-guide/SKILL.md`.
+
+- **Tables** (`read_table`): CSV with the delimiter whose header row names a designator column (title lines before
+  it skipped: Altium), KiCad `.pos`; column names of KiCad / Altium / JLCPCB / EasyEDA / Eagle mapped by
+  `COLUMNS` (unit suffixes `(mm)` / `(mil)` dropped). Values `12.5mm` / `500mil`, designator ranges `R1-R4`.
+- **Frame**: the pick-and-place frame (y up); the board frame is (x, -y). The outline comes from the gerber outline
+  layer (`gerber_outline`: Edge_Cuts / `.gko` / `.gm1` / `Profile` file function, extent of its draws), else
+  `[board] size` + `origin`. A part centre outside the outline is an error (wrong origin / units).
+- **Packages** (`packages.recognise`): footprint names of KiCad, JLCPCB / LCSC (`LQFP-48_7x7x05P`,
+  `QFN-32_L5.0-W5.0-P0.50`, `SMD,D6.3xL7.7mm`), tscircuit and common connector families -> a `Package` (family +
+  typical dimensions) -> pads in the IPC-7351 zero orientation, so `assembly_order` and `_mark` work unchanged.
+  Unknown names: `init` asks LCSC (`cost.package`, `encapStandard`, cached a day) and writes the answer as
+  `package`; else a `[package."name"]` table or a 2 mm box with a warning.
+- **Zero orientation** (`ZERO`): `[sources] footprints = "easyeda"` turns dual / quad packages by 90 deg, SOT-23 and
+  SMA by 180 deg in the part frame, measured on bench-psu (KiCad board with EasyEDA-derived footprints, pads compared
+  part by part). Not every EasyEDA part follows it (ESOP-8, SMB did not): per part `zero`. Bottom parts are mirrored
+  in x in the part frame before the rotation (KiCad's pos convention; `bottom_rotation` for others).
+- **Polarity**: a `cathode` / `plus` / `pin1` in the spec wins; else KiCad schematic pin names, else conventions
+  (diode pad 1 = cathode, CP / tantalum / SMD electrolytic pad 1 = +, pin 1). Every mark without `verified = true`
+  is a warning and a `CHECK:` line in the guide.
+- **Pictures** (`images.py`, stdlib): size from PNG / JPEG / WebP headers; `board_box` decodes 8-bit PNGs and
+  takes the extent of the pixels unlike the edge pixels of their row and column (plain, transparent and gradient
+  backgrounds: KiCad's render); rows / columns with < 2 % board pixels are dropped. `board_px` overrides; an aspect
+  ratio 1.5 % off the board's is a warning (overhanging antennas / connectors widen the box). The picture is the
+  drawing base (a nested SVG viewport cropped to the board, 62 % opacity), the bottom one flipped back when it is
+  `mirrored`. Sides without a picture get the synthetic pads.
+- **Check images** (`check_images`): `side-<side>.png` (the overview page as PNG) and `marks-N.png` (per marked
+  part: the picture around it alone and with the mark), for the agent to verify alignment and marks.
+- **PDF size**: cairo embeds the picture once per page (bench-psu: 34 pages, 10.5 MB); `compact_pdf` runs
+  Ghostscript with duplicate-image detection, lossless (1.4 MB). Without `gs` the PDF stays as it is.
+
 ---
 
 ## 10. Testing, style and types
@@ -694,7 +730,9 @@ the checked `out/<board>/kicad/<board>.kicad_pcb`:
 | bun | tsci's shebang is `env bun` | npm devDependency | comes from `node_modules/.bin` |
 | `kicad-cli` (KiCad 9 / 10) | `kicad.py`, `symlib.py` (library dir) | `$KICAD_CLI`, else PATH | ERC, DRC, refill, fab exports, renders |
 | `rsvg-convert` / `cairosvg` | `cli._png` (build, fix, check, inspect) | PATH / pip, optional | makes the PNG previews in `.work/preview/`; if neither exists one warning is printed per run, the SVGs are still written |
-| `rsvg-convert` | `assembly_draw.write_pdf` (`fab`, `assembly`) | PATH, required there | joins the page SVGs into the assembly PDF; missing = `AssemblyError` |
+| `rsvg-convert` | `assembly_draw.write_pdf` (`fab`, `assembly`, `guide`) | PATH, required there | joins the page SVGs into the assembly PDF; missing = `AssemblyError` |
+| `gs` (Ghostscript) | `assembly_kit.compact_pdf` (`guide build`) | PATH, optional | stores the board picture once in the guide PDF; missing = a larger PDF |
+| `pdftotext` (poppler) | `cli.cmd_guide` (`guide init`) | PATH, optional | `guide/schematic.txt` from a PDF schematic, for grep |
 | ngspice | `sim.py` (`check`) | PATH | `ngspice -b <deck>` per deck; missing = warning (error in strict mode), never a crash |
 | git | `update-skill` (`scripts/update_skill.py`, no `rm`), `clean` | PATH | `git clean -ffX` deletes ignored files in `.tmp` and `out` |
 | network | `docs` (llms.txt), `update-skill` (GitHub clone), `fix` (LCSC symbols, first time per part) | - | `fix` works offline: uncached parts get boxes |

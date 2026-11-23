@@ -711,7 +711,7 @@ def _side_title(side: str) -> tuple[str, str]:
             "BOTTOM SIDE - seen from below",
             "board turned over around its vertical axis: left and right are swapped against the top view",
         )
-    return "TOP SIDE - seen from above", "as in the KiCad layout"
+    return "TOP SIDE - seen from above", "as in the layout (CAD view)"
 
 
 def _badge(x: float, y: float, text: str, size: float = 3.0) -> tuple[str, float]:

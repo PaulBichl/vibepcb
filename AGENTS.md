@@ -269,6 +269,7 @@ it names before the part goes into a library.
 | `hatch run pcb new <name>` | Scaffold `boards/<name>/index.circuit.tsx` |
 | `hatch run pcb all <name>` | build + fix + check |
 | `hatch run pcb assembly <name>` | Assembly drawings for hand soldering into `out/<name>/fab/` (PDF + interactive HTML; `fab` makes them too) |
+| `hatch run pcb guide init\|build\|grid <folder>` | The same assembly guide for ANY board, no KiCad project: BOM + pick-and-place + renders (+ gerbers, schematic) in a folder, `assembly.toml` -> `<folder>/guide/`; follow the **assembly-guide skill** (`.claude/skills/assembly-guide/`) |
 | `hatch run pcb publish <name>` | review set for GitHub in `boards/<name>/hardware/` (needs a passing `check`; no fab files) |
 | `hatch run pcb cost <name> [--qty N]` | Batch cost, hand-assembled: BOM priced at LCSC (min order, multiples, stock) + bare boards (`[cost] pcb_usd` from a jlcpcb.com quote, else a labelled estimate; JLCPCB's quote API is not public) |
 | `hatch run pcb rules <name>` | Merged design / manufacturing rule profiles of a board, each value's source |

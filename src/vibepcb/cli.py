@@ -19,6 +19,8 @@ vibepcb fab <board>     part availability check, gerbers/drill zip, BOM, pick-an
 vibepcb bringup <board> out/<board>/fab/<board>-bringup.md (rails, test points, power-on checklist) + <board>-pins.h
 vibepcb assembly <board> out/<board>/fab/<board>-assembly.pdf + .html: assembly drawings for hand soldering (order,
                         per-side drawings, bottom mirrored, pin 1 / cathode / + marks, one panel per BOM line)
+vibepcb guide init|build|grid <folder>  assembly guide WITHOUT a KiCad board: BOM + pick-and-place + renders
+                        (+ gerbers, schematic) in a folder -> assembly.toml -> <folder>/guide/ (PDF, HTML, check PNGs)
 vibepcb review <board>  [--run | --merge] reviewer-agent package in out/<board>/.work/review/; --run starts a fresh
                         reviewer ($VIBEPCB_REVIEWER, default `claude -p --agent pcb-reviewer`) and merges its answers
 vibepcb cost <board>    [--qty N] batch cost, hand-assembled: parts priced at LCSC + bare boards -> out/<board>/cost.txt
@@ -63,7 +65,7 @@ from vibepcb.check import findings, history, hotspots, inspect, placement, revie
 from vibepcb.core import doctor, paths, proc, progress, sexpr
 from vibepcb.kicad import fixes, schgen, testpoints
 from vibepcb.kicad import project as kicad
-from vibepcb.output import assembly_draw, bringup, cost
+from vibepcb.output import assembly_draw, assembly_kit, bringup, cost
 from vibepcb.parts import altium as part_altium
 from vibepcb.parts import build as part_build
 from vibepcb.parts import check as part_check
@@ -890,6 +892,44 @@ def _write_assembly(board: str) -> list[Path]:
                                else None, bom_csv=bom if bom.exists() else None)  # fmt: skip
 
 
+def cmd_guide(args: argparse.Namespace) -> int:
+    """Assembly guide from a kit folder (no KiCad board): see :mod:`vibepcb.output.assembly_kit`."""
+    root = Path(args.folder).resolve()
+    if args.action == "init":
+        if not root.is_dir():
+            print(f"error: {root} is not a folder", file=sys.stderr)
+            return 1
+        files = assembly_kit.discover(root)
+        for key in ("bom", "cpl", "gerbers", "schematic", "top", "bottom"):
+            given = getattr(args, key)
+            if given:
+                files[key] = Path(given).resolve()
+        lookup = None if args.offline else cost.package
+        spec, notes = assembly_kit.init(root, files, name=args.name, lookup=lookup)
+        for key, path in sorted(files.items()):
+            print(f"  {key:10} {path.name}")
+        print(f"wrote {spec}")
+        for note in notes:
+            print(f"  TODO {note}")
+        if "schematic" in files and files["schematic"].suffix.lower() == ".pdf" and shutil.which("pdftotext"):
+            text = root / assembly_kit.OUT / "schematic.txt"
+            text.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["pdftotext", "-layout", str(files["schematic"]), str(text)], check=False)
+            print(f"  schematic text for grep: {text}")
+        return 0
+    kit = assembly_kit.load(root)
+    if args.action == "grid":
+        print(assembly_kit.grid_image(kit, args.side, tuple(args.area) if args.area else None, step=args.step))
+        return 0
+    with _phase("assembly guide (PDF + HTML) + check images"):
+        written = [] if kit.problems else assembly_kit.write(kit)
+        written += assembly_kit.check_images(kit)
+    print(assembly_kit.summary(kit), end="")
+    for f in written:
+        print(f"  {f}")
+    return 1 if kit.problems else 0
+
+
 def cmd_assembly(board: str) -> int:
     pcb = paths.kicad_dir(board) / f"{board}.kicad_pcb"
     if not pcb.exists():
@@ -1193,6 +1233,17 @@ def main(argv: list[str] | None = None) -> int:
     part_parser.add_argument("--datasheet", help="datasheet URL or file, when no distributor answers")
     part_parser.add_argument("--standard", default="altium-students-2022", help="rules/parts/<name>.toml")
     part_parser.add_argument("--altium", help="export: folder for the Altium import set")
+    guide_parser = sub.add_parser("guide", help="assembly guide from BOM + pick-and-place + renders (no KiCad board)")
+    guide_parser.add_argument("action", choices=["init", "build", "grid"])
+    guide_parser.add_argument("folder", help="the kit folder (its assembly.toml)")
+    for key in ("bom", "cpl", "gerbers", "schematic", "top", "bottom"):
+        guide_parser.add_argument(f"--{key}", help=f"init: the {key} file (default: guessed from the file names)")
+    guide_parser.add_argument("--name", help="init: board name (default: the folder name)")
+    guide_parser.add_argument("--offline", action="store_true", help="init: no LCSC package lookup")
+    guide_parser.add_argument("--side", choices=["top", "bottom"], default="top", help="grid: which picture")
+    guide_parser.add_argument("--area", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"),
+                              help="grid: zoom (mm, pick-and-place frame)")  # fmt: skip
+    guide_parser.add_argument("--step", type=float, default=1.0, help="grid: line spacing in mm (labels every 5)")
     sub.add_parser("rules").add_argument("board")
     sub.add_parser("list")
     sub.add_parser("docs")
@@ -1218,6 +1269,8 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_part(args)
             case "cost":
                 return cmd_cost(args.board, args.qty)
+            case "guide":
+                return cmd_guide(args)
             case "clone":
                 return cmd_clone(args.board, args.new)
             case "padtable":
@@ -1262,6 +1315,7 @@ def main(argv: list[str] | None = None) -> int:
         tscircuit.TscircuitError,
         kicad.KicadCliError,
         assembly_draw.AssemblyError,
+        assembly_kit.KitError,
         config.ConfigError,
         routes.RoutesError,
         FileNotFoundError,
