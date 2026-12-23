@@ -888,8 +888,9 @@ def _write_assembly(board: str) -> list[Path]:
     fab = paths.board_out(board) / "fab"
     circuit = paths.raw_dir(board) / f"{board}.circuit.json"
     bom = fab / f"{board}-bom.csv"
+    rails = intent.load(board).rails
     return assembly_draw.write(pcb, fab, paths.work_dir(board) / "assembly", circuit_json=circuit if circuit.exists()
-                               else None, bom_csv=bom if bom.exists() else None)  # fmt: skip
+                               else None, bom_csv=bom if bom.exists() else None, rails=rails)  # fmt: skip
 
 
 def cmd_guide(args: argparse.Namespace) -> int:

@@ -3,7 +3,8 @@
 ``collect`` reads the checked KiCad board (footprints, pads, courtyards via :mod:`vibepcb.core.sexpr`), the
 schematic's pin names, tscircuit's circuit JSON (port hints: anode / cathode / +) and the fab BOM, and returns a
 :class:`Assembly`: the parts with their polarity mark, the BOM lines split into assembly steps in hand-soldering
-order (:func:`assembly_order`), test points / DNP parts apart. :mod:`vibepcb.output.assembly_draw` draws it
+order (:func:`assembly_order`), every pad's pin name and net (:func:`bridges`, :meth:`Assembly.low_ohm_links`: which
+beeps of a continuity tester are no short), test points / DNP parts apart. :mod:`vibepcb.output.assembly_draw` draws it
 (``<board>-assembly.pdf`` and ``<board>-assembly.html``). Deterministic: sorted, no timestamps.
 """
 
@@ -17,8 +18,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from vibepcb.core import sexpr
+from vibepcb.kicad import testpoints
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
     from vibepcb.core.sexpr import Node
@@ -54,6 +57,11 @@ RANKS = (  # hand-soldering order within a side: lowest / smallest first, connec
     "through-hole connectors / switches",
 )
 THT_RANK = 5
+BRIDGE_GAP = 0.8  # mm between two pads: solder bridges this easily, so the pin maps say whether it matters
+BEEP_OHMS = 10.0  # a continuity tester beeps through resistors up to about this (most up to 30 .. 50 ohm)
+LOW_OHM = re.compile(r"^(L|FB|F|FH|NT|JP)\d", re.IGNORECASE)  # inductors, ferrites, fuses, net ties, jumpers
+RESISTOR = re.compile(r"^(R|RS)\d", re.IGNORECASE)
+ANONYMOUS_NET = re.compile(r"^(Net-\(|unconnected-\()", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -64,6 +72,13 @@ class Pad:
     corners: tuple[Point, ...]  # copper outline (rotated rectangle) in board mm
     round: bool  # circle / oval: drawn as an ellipse in the fallback base drawing
     tht: bool
+    name: str = ""  # the pin's name in the schematic ("" when it says no more than the number)
+    net: str = ""  # "" = not connected
+
+    @property
+    def box(self) -> Box:
+        xs, ys = [c[0] for c in self.corners], [c[1] for c in self.corners]
+        return min(xs), min(ys), max(xs), max(ys)
 
 
 @dataclass(frozen=True)
@@ -152,6 +167,8 @@ class Assembly:
     holes: list[Hole]
     steps: list[Step] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    supplies: frozenset[str] = frozenset()  # supply nets by name / power symbol / intent.toml
+    grounds: frozenset[str] = frozenset()
 
     @property
     def width(self) -> float:
@@ -176,6 +193,37 @@ class Assembly:
             (p for p in self.parts if not p.testpoint and (p.dnp or not p.in_bom)), key=lambda p: natural_key(p.ref)
         )
 
+    @property
+    def nets(self) -> dict[str, list[tuple[str, str]]]:
+        """``net -> (ref, pad number)`` of every pad on it (a number once per part); grounds first, then supplies,
+        named nets, unnamed nets. Empty for a board without net data (``pcb guide``)."""
+        found: dict[str, dict[tuple[str, str], None]] = {}
+        for part in self.parts:
+            for pad in sorted(part.pads, key=lambda p: natural_key(p.number)):
+                if pad.net:
+                    found.setdefault(pad.net, {})[part.ref, pad.number] = None
+        order = {"gnd": 0, "supply": 1, "signal": 2}
+        keys = sorted(found, key=lambda n: (order[self.net_kind(n)], bool(ANONYMOUS_NET.match(n)), natural_key(n), n))
+        return {net: list(found[net]) for net in keys}
+
+    def net_kind(self, net: str) -> str:
+        """``gnd`` | ``supply`` | ``signal`` | ``nc`` (no net)."""
+        if not net:
+            return "nc"
+        return "gnd" if net in self.grounds else "supply" if net in self.supplies else "signal"
+
+    def low_ohm_links(self) -> list[tuple[str, str, str]]:
+        """``(net, net, ref)``: different nets joined by a fitted part a continuity tester beeps through
+        (inductor, ferrite, fuse, shunt / resistor up to :data:`BEEP_OHMS`): a beep there is not a short."""
+        links = []
+        for part in self.parts:
+            nets = sorted({p.net for p in part.pads if p.net})
+            if len(nets) != 2 or part.dnp or not part.in_bom:
+                continue
+            if LOW_OHM.match(part.ref) or (RESISTOR.match(part.ref) and ohms(part.value) <= BEEP_OHMS):
+                links.append((nets[0], nets[1], part.ref))
+        return links
+
     def side_parts(self, side: str) -> list[Part]:
         return [p for p in self.parts if p.side == side]
 
@@ -183,6 +231,39 @@ class Assembly:
 def natural_key(ref: str) -> tuple[str, int, str]:
     m = re.match(r"(\D*)(\d*)(.*)", ref)
     return (m[1], int(m[2] or 0), m[3]) if m else (ref, 0, "")
+
+
+def ohms(value: str) -> float:
+    """The resistance a value text gives (``20m\u03a9``, ``4R7``, ``0R``, ``10k``, ``R005``); inf when it is none."""
+    text = re.sub(r"\s|\u03a9|\u2126|ohms?", "", value, flags=re.IGNORECASE)
+    m = re.match(r"(\d*)([RkKmM])(\d+)(?![\w])", text)
+    if m:
+        text = f"{m[1] or 0}.{m[3]}{m[2]}"
+    m = re.match(r"(\d+(?:\.\d+)?)([RkKmMG]?)(?![\w.-])", text)
+    return float(m[1]) * {"": 1, "R": 1, "m": 1e-3, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9}[m[2]] if m else math.inf
+
+
+def bridges(part: Part) -> list[tuple[Pad, Pad]]:
+    """Neighbouring pads (gap up to :data:`BRIDGE_GAP`, no pad of another net between them) on the same net: a
+    solder bridge there is no short."""
+    pads = [p for p in part.pads if p.net]
+    out = []
+    for i, a in enumerate(pads):
+        for b in pads[i + 1 :]:
+            if a.net != b.net:
+                continue
+            (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = a.box, b.box
+            gap = math.hypot(max(bx0 - ax1, ax0 - bx1, 0), max(by0 - ay1, ay0 - by1, 0))
+            if gap <= BRIDGE_GAP and not any(_between(a, b, p) for p in part.pads if p.net != a.net):
+                out.append((a, b))
+    return out
+
+
+def _between(a: Pad, b: Pad, other: Pad) -> bool:
+    """Whether ``other`` lies on the line between the centres of ``a`` and ``b``."""
+    x0, y0, x1, y1 = other.box
+    points = ((a.x + (b.x - a.x) * k / 40, a.y + (b.y - a.y) * k / 40) for k in range(41))
+    return any(x0 <= x <= x1 and y0 <= y <= y1 for x, y in points)
 
 
 # --- geometry ----------------------------------------------------------------
@@ -203,7 +284,12 @@ def _to_board(fp: list[Node]) -> tuple[float, float, float]:
     return _num(at, 1), _num(at, 2), _num(at, 3)
 
 
-def _pad(fp: list[Node], pad: list[Node]) -> Pad:
+def _pin_name(number: str, name: str) -> str:
+    """``name`` when it tells more than the pad number (not ``1``, ``pin1``, ``~``)."""
+    return "" if name in ("~", number) or re.fullmatch(r"(pin|pad)?_?\d+", name, re.IGNORECASE) else name
+
+
+def _pad(fp: list[Node], pad: list[Node], names: dict[str, str] | None = None) -> Pad:
     fx, fy, fa = _to_board(fp)
     at, size = sexpr.child(pad, "at"), sexpr.child(pad, "size")
     px, py, pa = _num(at, 1), _num(at, 2), _num(at, 3)  # a pad's angle is absolute (footprint rotation included)
@@ -226,6 +312,8 @@ def _pad(fp: list[Node], pad: list[Node]) -> Pad:
         corners=tuple(corners),
         round=str(pad[3]) in ("circle", "oval") and primitives is None,
         tht=kind == "thru_hole",
+        name=_pin_name(str(pad[1]), (names or {}).get(str(pad[1]), "")),
+        net="" if (net := testpoints.pad_net(pad)).lower().startswith("unconnected-(") else net,
     )
 
 
@@ -538,10 +626,16 @@ def _meaningful(value: str, ref: str) -> bool:
 
 
 def collect(
-    pcb_path: Path, sch_path: Path | None = None, *, circuit_json: Path | None = None, bom_csv: Path | None = None
+    pcb_path: Path,
+    sch_path: Path | None = None,
+    *,
+    circuit_json: Path | None = None,
+    bom_csv: Path | None = None,
+    rails: Iterable[str] = (),
 ) -> Assembly:
     """The assembly data of a checked board (``pcb_path``); the schematic, circuit JSON and the fab BOM
-    (``<board>-bom.csv``, JLCPCB format) are optional sources for pin names, polarity hints and BOM lines."""
+    (``<board>-bom.csv``, JLCPCB format) are optional sources for pin names, polarity hints and BOM lines. ``rails``: supply nets the names don't show
+    (``intent.toml``: ``OUT1``)."""
     pcb = sexpr.load(pcb_path)
     sch = sexpr.load(sch_path) if sch_path is not None and sch_path.exists() else []
     pin_names = schematic_pin_names(sch) if sch else {}
@@ -567,7 +661,7 @@ def collect(
             continue
         layer = sexpr.child(fp, "layer")
         side = "bottom" if layer is not None and str(layer[1]) == "B.Cu" else "top"
-        pads = [_pad(fp, pad) for pad in raw_pads if str(pad[2]) != "np_thru_hole"]
+        pads = [_pad(fp, pad, pin_names.get(ref)) for pad in raw_pads if str(pad[2]) != "np_thru_hole"]
         outline = _courtyard(fp) or (_pad_extent(pads) if pads else [])
         fx, fy, fa = _to_board(fp)
         if not outline:
@@ -614,6 +708,7 @@ def collect(
     layers = sexpr.child(pcb, "layers")
     copper = [n for n in (layers or [])[1:] if isinstance(n, list) and len(n) > 1 and str(n[1]).endswith(".Cu")]
     general = sexpr.child(pcb, "general")
+    supplies, grounds = testpoints.rail_nets(testpoints.parts(pcb), sch or None)
     assembly = Assembly(
         name=pcb_path.stem,
         revision=_revision(pcb),
@@ -624,6 +719,8 @@ def collect(
         parts=parts,
         holes=sorted(holes, key=lambda h: (h.y, h.x)),
         warnings=warnings,
+        supplies=frozenset(supplies) | (frozenset(rails) - frozenset(grounds)),
+        grounds=frozenset(grounds),
     )
     assembly.steps = assembly_order(fitted, groups)
     return assembly

@@ -7,12 +7,11 @@ reference labels are drawn on top in page coordinates, so text is never mirrored
 they fit, else next to it, else on a leader line; :func:`place_labels` never lets two labels overlap.
 
 ``write_pdf``: A4 landscape pages (title + assembly order table, one overall drawing per side, two assembly steps
-per page), SVG pages joined by ``rsvg-convert``. ``render_html``: one self-contained file (inline SVG, CSS, JS).
+per page, pin maps and the net list from :mod:`vibepcb.output.assembly_pins`), SVG pages joined by ``rsvg-convert``. ``render_html``: one self-contained file (inline SVG, CSS, JS).
 """
 
 from __future__ import annotations
 
-import html
 import json
 import math
 import re
@@ -24,29 +23,33 @@ from typing import TYPE_CHECKING
 
 from vibepcb.core import proc
 from vibepcb.output import assembly as asm
+from vibepcb.output import assembly_pins as pins
+from vibepcb.output.assembly_svg import (
+    FONT,
+    FOOTER_H,
+    MARGIN,
+    PAGE_H,
+    PAGE_W,
+    View,
+    esc,
+    fit_view,
+    num,
+    poly,
+    text_lines,
+    text_width,
+    wrap,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from vibepcb.output.assembly import Assembly, Box, Part, Point, Step
 
-PAGE_W, PAGE_H = 297.0, 210.0  # A4 landscape, mm (SVG user unit = 1 mm)
-MARGIN = 8.0
-FOOTER_H = 7.0
-FONT = "DejaVu Sans, Arial, Helvetica, sans-serif"
 LABEL_MIN = 1.5  # mm: smallest reference text inside a part
 LABEL_OUT = 1.8  # mm: reference text next to a part / on a leader
 STEPS_PER_PAGE = 2
 RING_MAX = 6  # a step with up to this many parts rings its small ones (more rings clutter a dense step)
 RING_PART = 6.0  # mm on the page: parts smaller than this are hard to spot without a ring
-# DejaVu Sans advance widths (em), an upper bound for Arial / Helvetica too: text boxes for collision tests
-_WIDTH = dict.fromkeys("0123456789", 0.64) | {
-    "A": 0.69, "B": 0.69, "C": 0.72, "D": 0.77, "E": 0.64, "F": 0.58, "G": 0.78, "H": 0.76, "I": 0.30, "J": 0.50,
-    "K": 0.69, "L": 0.58, "M": 0.87, "N": 0.75, "O": 0.79, "P": 0.67, "Q": 0.79, "R": 0.72, "S": 0.67, "T": 0.62,
-    "U": 0.74, "V": 0.69, "W": 0.99, "X": 0.69, "Y": 0.67, "Z": 0.69, " ": 0.32, ".": 0.32, ",": 0.32, "-": 0.37,
-    "/": 0.34, "(": 0.39, ")": 0.39, ":": 0.34, "_": 0.50, "+": 0.84, "i": 0.28, "l": 0.28, "j": 0.28, "f": 0.36,
-    "t": 0.40, "r": 0.42, "m": 0.98, "w": 0.82,
-}  # fmt: skip
 PRINT_CSS = """
 text { font-family: %(font)s; fill: #111; }
 .board-bg { fill: #fff; }
@@ -59,10 +62,23 @@ text { font-family: %(font)s; fill: #111; }
 .hl .body { fill: #ffb300; fill-opacity: 0.55; stroke: #c25e00; stroke-width: 0.45; }
 .ring { fill: none; stroke: #e07800; stroke-width: 0.4; stroke-opacity: 0.8; }
 .markpad { fill: #d0021b; fill-opacity: 0.75; }
+.markpad.open { fill: none; stroke: #d0021b; stroke-width: 0.35; }
+.np { stroke: none; }
+.np.gnd { fill: #1c57b8; }
+.np.supply { fill: #9c36b5; }
+.np.signal { fill: #b9b9b9; }
+.np.nc { fill: #fff; stroke: #888; stroke-width: 0.15; stroke-dasharray: 0.4 0.3; }
+.net { font-weight: bold; }
+.net.gnd { fill: #1c57b8; }
+.net.supply { fill: #862e9c; }
+.net.nc { fill: #888; font-weight: normal; font-style: italic; }
+.tie { stroke: #2b9a3e; stroke-width: 0.8; stroke-linecap: round; }
+.pinline { stroke: #777; stroke-width: 0.12; fill: none; }
+.mapbody { fill: #f7f7f7; stroke: #8c8c8c; stroke-width: 0.16; }
 .mark { stroke: #d0021b; fill: none; stroke-linecap: round; }
 .markdot { fill: #d0021b; }
 .ref { font-weight: bold; paint-order: stroke; stroke: #fff; stroke-width: 0.35; stroke-linejoin: round; }
-.tp .ref { fill: #777; font-weight: normal; font-style: italic; }
+.tp .ref { fill: #333; font-weight: normal; font-style: italic; }
 .leader { stroke: #333; stroke-width: 0.16; fill: none; }
 .leaderdot { fill: #333; }
 .hole { fill: none; stroke: #444; stroke-width: 0.2; }
@@ -84,68 +100,6 @@ text { font-family: %(font)s; fill: #111; }
 
 class AssemblyError(RuntimeError):
     """A drawing could not be made (kicad-cli / rsvg-convert failed)."""
-
-
-def text_width(text: str, size: float, *, bold: bool = False) -> float:
-    """Advance width of ``text`` (mm) at font size ``size``; bold glyphs are ~10 % wider."""
-    return sum(_WIDTH.get(c, 0.62 if c.islower() else 0.72) for c in text) * size * (1.13 if bold else 1.03)
-
-
-def _esc(text: str) -> str:
-    return html.escape(text, quote=True)
-
-
-def _f(v: float) -> str:
-    return f"{v:.3f}".rstrip("0").rstrip(".")
-
-
-# --- view: board mm -> page mm -------------------------------------------------
-
-
-@dataclass(frozen=True)
-class View:
-    """Board -> page transform. The bottom side is mirrored in x: the board turned over around its vertical axis."""
-
-    side: str
-    scale: float
-    outline: Box  # board extent
-    ox: float  # page position of the board's left / top edge
-    oy: float
-
-    @property
-    def mirrored(self) -> bool:
-        return self.side == "bottom"
-
-    def page(self, x: float, y: float) -> Point:
-        bx0, by0, bx1, _ = self.outline
-        if self.mirrored:
-            x = bx0 + bx1 - x
-        return self.ox + (x - bx0) * self.scale, self.oy + (y - by0) * self.scale
-
-    def box(self, points: Iterable[Point]) -> Box:
-        pts = [self.page(x, y) for x, y in points]
-        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-        return min(xs), min(ys), max(xs), max(ys)
-
-    @property
-    def matrix(self) -> str:
-        bx0, by0, bx1, _ = self.outline
-        s = self.scale
-        a, e = (-s, self.ox + bx1 * s) if self.mirrored else (s, self.ox - bx0 * s)
-        return f"matrix({_f(a)} 0 0 {_f(s)} {_f(e)} {_f(self.oy - by0 * s)})"
-
-    @property
-    def board_box(self) -> Box:
-        bx0, by0, bx1, by1 = self.outline
-        return self.ox, self.oy, self.ox + (bx1 - bx0) * self.scale, self.oy + (by1 - by0) * self.scale
-
-
-def fit_view(side: str, outline: Box, area: Box, *, max_scale: float = 12.0) -> View:
-    """The view that fits the board into ``area`` (page mm), centred."""
-    bw, bh = outline[2] - outline[0], outline[3] - outline[1]
-    aw, ah = area[2] - area[0], area[3] - area[1]
-    scale = min(aw / bw, ah / bh, max_scale)
-    return View(side, scale, outline, area[0] + (aw - bw * scale) / 2, area[1] + (ah - bh * scale) / 2)
 
 
 # --- base drawing (kicad-cli) ----------------------------------------------------
@@ -197,7 +151,7 @@ def _fallback_pads(parts: Iterable[Part], side: str) -> str:
         for pad in part.pads:
             if part.side != side and not pad.tht:
                 continue
-            pts = " ".join(f"{_f(x)},{_f(y)}" for x, y in pad.corners)
+            pts = " ".join(f"{num(x)},{num(y)}" for x, y in pad.corners)
             items.append(f'<polygon points="{pts}" fill="__INK__"/>')
     return "".join(items)
 
@@ -208,9 +162,9 @@ def _base_svg(base: Base | None, assembly: Assembly, view: View, *, paper: str) 
     else:
         x0, y0, x1, y1 = assembly.outline
         pads = _fallback_pads(assembly.parts, view.side)
-        edge = (f'<rect x="{_f(x0)}" y="{_f(y0)}" width="{_f(x1 - x0)}" height="{_f(y1 - y0)}" '
+        edge = (f'<rect x="{num(x0)}" y="{num(y0)}" width="{num(x1 - x0)}" height="{num(y1 - y0)}" '
                 'style="fill:none;stroke:__INK__;stroke-width:__EDGEW__"/>')  # fmt: skip
-    edge = edge.replace("__EDGEW__", _f(0.35 / view.scale))
+    edge = edge.replace("__EDGEW__", num(0.35 / view.scale))
     sub = {"__INK__": "currentColor", "__PAPER__": paper}
     for key, value in sub.items():
         pads, edge = pads.replace(key, value), edge.replace(key, value)
@@ -280,12 +234,12 @@ def _segment_hits_box(p: Point, q: Point, b: Box) -> bool:
     """Liang-Barsky: whether segment p-q passes through the open box ``b``."""
     t0, t1 = 0.0, 1.0
     dx, dy = q[0] - p[0], q[1] - p[1]
-    for denom, num in ((-dx, p[0] - b[0]), (dx, b[2] - p[0]), (-dy, p[1] - b[1]), (dy, b[3] - p[1])):
+    for denom, dist in ((-dx, p[0] - b[0]), (dx, b[2] - p[0]), (-dy, p[1] - b[1]), (dy, b[3] - p[1])):
         if abs(denom) < 1e-12:
-            if num < 0:
+            if dist < 0:
                 return False
             continue
-        t = num / denom
+        t = dist / denom
         if denom < 0:
             t0 = max(t0, t)
         else:
@@ -510,18 +464,15 @@ def _segment_keys(grid: _Grid, p: Point, q: Point, own: str) -> list[str]:
 # --- one side --------------------------------------------------------------------
 
 
-def _poly(points: Iterable[Point], cls: str) -> str:
-    return f'<polygon class="{cls}" points="{" ".join(f"{_f(x)},{_f(y)}" for x, y in points)}"/>'
-
-
 def _mark_svg(part: Part, view: View, *, size: float) -> tuple[str, list[Box]]:
-    """The orientation mark of a part (page coordinates) and the boxes it covers."""
+    """The orientation mark of a part (page coordinates) and the boxes it covers. A pad with a net is only framed:
+    its fill shows the net's colour."""
     mark = part.mark
     pad = part.pad(mark.pad) if mark is not None else None
     if mark is None or pad is None:
         return "", []
     corners = [view.page(x, y) for x, y in pad.corners]
-    out = [_poly(corners, "markpad")]
+    out = [poly(corners, "markpad open" if pad.net else "markpad")]
     px, py = view.page(pad.x, pad.y)
     if mark.kind == "pin1" or len({p.number for p in part.pads}) != 2:
         cx, cy = view.page(part.x, part.y)
@@ -538,21 +489,21 @@ def _mark_svg(part: Part, view: View, *, size: float) -> tuple[str, list[Box]]:
     if mark.kind == "pin1":
         r = size * 0.32
         mx, my = px + dx * (reach + r + 0.25), py + dy * (reach + r + 0.25)
-        out.append(f'<circle class="markdot" cx="{_f(mx)}" cy="{_f(my)}" r="{_f(r)}"/>')
+        out.append(f'<circle class="markdot" cx="{num(mx)}" cy="{num(my)}" r="{num(r)}"/>')
         boxes.append((mx - r, my - r, mx + r, my + r))
     elif mark.kind == "cathode":
         w = max(size * 0.22, 0.3)
         mx, my = px + dx * (reach + w / 2 + 0.2), py + dy * (reach + w / 2 + 0.2)
         half = max(across, size * 0.35)
         a, b = (mx - dy * half, my + dx * half), (mx + dy * half, my - dx * half)
-        out.append(f'<line class="mark" x1="{_f(a[0])}" y1="{_f(a[1])}" x2="{_f(b[0])}" y2="{_f(b[1])}" '
-                   f'stroke-width="{_f(w)}"/>')  # fmt: skip
+        out.append(f'<line class="mark" x1="{num(a[0])}" y1="{num(a[1])}" x2="{num(b[0])}" y2="{num(b[1])}" '
+                   f'stroke-width="{num(w)}"/>')  # fmt: skip
         boxes.append(_grow(_segment_bbox(a, b), w / 2))
     else:  # plus
         arm, w = size * 0.42, max(size * 0.16, 0.25)
         mx, my = px + dx * (reach + arm + 0.35), py + dy * (reach + arm + 0.35)
-        out.append(f'<path class="mark" d="M{_f(mx - arm)} {_f(my)}H{_f(mx + arm)}M{_f(mx)} {_f(my - arm)}'
-                   f'V{_f(my + arm)}" stroke-width="{_f(w)}"/>')  # fmt: skip
+        out.append(f'<path class="mark" d="M{num(mx - arm)} {num(my)}H{num(mx + arm)}M{num(mx)} {num(my - arm)}'
+                   f'V{num(my + arm)}" stroke-width="{num(w)}"/>')  # fmt: skip
         boxes.append((mx - arm, my - arm, mx + arm, my + arm))
     return "".join(out), boxes
 
@@ -564,14 +515,14 @@ def _dimensions(view: View) -> tuple[str, list[Box]]:
     off, t = 4.0, 2.2
     by, lx = y1 + off, x0 - off
     out = [
-        f'<path class="dim" d="M{_f(x0)} {_f(y1 + 0.8)}V{_f(by + 1)}M{_f(x1)} {_f(y1 + 0.8)}V{_f(by + 1)}'
-        f'M{_f(x0)} {_f(by)}H{_f(x1)}M{_f(x0 - 0.8)} {_f(y0)}H{_f(lx - 1)}M{_f(x0 - 0.8)} {_f(y1)}H{_f(lx - 1)}'
-        f'M{_f(lx)} {_f(y0)}V{_f(y1)}"/>',
+        f'<path class="dim" d="M{num(x0)} {num(y1 + 0.8)}V{num(by + 1)}M{num(x1)} {num(y1 + 0.8)}V{num(by + 1)}'
+        f'M{num(x0)} {num(by)}H{num(x1)}M{num(x0 - 0.8)} {num(y0)}H{num(lx - 1)}M{num(x0 - 0.8)} {num(y1)}H{num(lx - 1)}'
+        f'M{num(lx)} {num(y0)}V{num(y1)}"/>',
         _arrow(x0, by, 1, 0), _arrow(x1, by, -1, 0), _arrow(lx, y0, 0, 1), _arrow(lx, y1, 0, -1),
-        f'<text class="dimtext halo" x="{_f((x0 + x1) / 2)}" y="{_f(by - 0.6)}" font-size="{t}" text-anchor="middle" '
+        f'<text class="dimtext halo" x="{num((x0 + x1) / 2)}" y="{num(by - 0.6)}" font-size="{t}" text-anchor="middle" '
         f'>{width:.1f} mm</text>',
-        f'<text class="dimtext" x="{_f(lx - 0.6)}" y="{_f((y0 + y1) / 2)}" font-size="{t}" text-anchor="middle" '
-        f'transform="rotate(-90 {_f(lx - 0.6)} {_f((y0 + y1) / 2)})">{height:.1f} mm</text>',
+        f'<text class="dimtext" x="{num(lx - 0.6)}" y="{num((y0 + y1) / 2)}" font-size="{t}" text-anchor="middle" '
+        f'transform="rotate(-90 {num(lx - 0.6)} {num((y0 + y1) / 2)})">{height:.1f} mm</text>',
     ]  # fmt: skip
     tw = text_width(f"{width:.1f} mm", t)
     boxes = [
@@ -583,8 +534,8 @@ def _dimensions(view: View) -> tuple[str, list[Box]]:
 
 def _arrow(x: float, y: float, dx: float, dy: float) -> str:
     s, w = 1.2, 0.45
-    return (f'<path class="dimtext" d="M{_f(x)} {_f(y)}L{_f(x + dx * s - dy * w)} {_f(y + dy * s + dx * w)}'
-            f'L{_f(x + dx * s + dy * w)} {_f(y + dy * s - dx * w)}Z"/>')  # fmt: skip
+    return (f'<path class="dimtext" d="M{num(x)} {num(y)}L{num(x + dx * s - dy * w)} {num(y + dy * s + dx * w)}'
+            f'L{num(x + dx * s + dy * w)} {num(y + dy * s - dx * w)}Z"/>')  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -617,9 +568,11 @@ def draw_side(
     size = label_size or min(3.2, max(1.8, 0.85 * view.scale))
     out = [_base_svg(base, assembly, view, paper=paper)]
     obstacles: list[tuple[Box, str]] = []
+    nets = pins.has_nets(assembly)
     for part in through:  # through-hole parts of the other side: their pins come through here
-        out.append(f'<g class="part other" data-ref="{_esc(part.ref)}">'
-                   f'{_poly((view.page(x, y) for x, y in part.outline), "body")}</g>')  # fmt: skip
+        pads = pins.pads_svg(assembly, part, view, interactive=interactive, only_tht=True) if nets else ""
+        out.append(f'<g class="part other" data-ref="{esc(part.ref)}">'
+                   f'{poly((view.page(x, y) for x, y in part.outline), "body")}{pads if highlight is None else ""}</g>')  # fmt: skip
         obstacles += [(view.box(pad.corners), "") for pad in part.pads if pad.tht]
     labelled = []
     pad_boxes: dict[str, list[Box]] = {}
@@ -642,16 +595,17 @@ def draw_side(
         if highlight is not None and part.ref in highlight and len(highlight) <= RING_MAX and small:
             r = max(math.hypot(box[2] - box[0], box[3] - box[1]) / 2 + 1.0, 2.6)
             cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
-            ring = f'<circle class="ring" cx="{_f(cx)}" cy="{_f(cy)}" r="{_f(r)}"/>'
-        out.append(f'<g class="{cls}" data-ref="{_esc(part.ref)}">{ring}'
-                   f'{_poly((view.page(x, y) for x, y in part.outline), "body")}{mark}</g>')  # fmt: skip
+            ring = f'<circle class="ring" cx="{num(cx)}" cy="{num(cy)}" r="{num(r)}"/>'
+        pads = pins.pads_svg(assembly, part, view, interactive=interactive) if nets and show else ""
+        out.append(f'<g class="{cls}" data-ref="{esc(part.ref)}">{ring}'
+                   f'{poly((view.page(x, y) for x, y in part.outline), "body")}{pads}{mark}</g>')  # fmt: skip
         if show:
             labelled.append((part.ref, part.ref, box))
             pad_boxes[part.ref] = [view.box(p.corners) for p in part.pads]
     for hole in assembly.holes:
         hx, hy = view.page(hole.x, hole.y)
         r = hole.diameter / 2 * view.scale
-        out.append(f'<circle class="hole" cx="{_f(hx)}" cy="{_f(hy)}" r="{_f(r)}"/>')
+        out.append(f'<circle class="hole" cx="{num(hx)}" cy="{num(hy)}" r="{num(r)}"/>')
         obstacles.append(((hx - r, hy - r, hx + r, hy + r), ""))
     if dimensions:
         dims, dim_boxes = _dimensions(view)
@@ -669,20 +623,20 @@ def _labels_svg(labels: list[Label], assembly: Assembly, *, interactive: bool) -
     out = []
     for label in labels:
         tp = " tp" if by_ref[label.ref].testpoint else ""
-        attrs = f' data-ref="{_esc(label.ref)}"' if interactive else ""
+        attrs = f' data-ref="{esc(label.ref)}"' if interactive else ""
         out.append(f'<g class="lbl{tp}"{attrs}>')
         if label.leader:
             (sx, sy), (ex, ey) = label.leader
-            out.append(f'<line class="leader" x1="{_f(sx)}" y1="{_f(sy)}" x2="{_f(ex)}" y2="{_f(ey)}"/>'
-                       f'<circle class="leaderdot" cx="{_f(ex)}" cy="{_f(ey)}" r="0.3"/>')  # fmt: skip
+            out.append(f'<line class="leader" x1="{num(sx)}" y1="{num(sy)}" x2="{num(ex)}" y2="{num(ey)}"/>'
+                       f'<circle class="leaderdot" cx="{num(ex)}" cy="{num(ey)}" r="0.3"/>')  # fmt: skip
         baseline = label.size * 0.36
         if label.vertical:
             x, y = label.x + baseline, label.y
-            rot = f' transform="rotate(-90 {_f(x)} {_f(y)})"'
+            rot = f' transform="rotate(-90 {num(x)} {num(y)})"'
         else:
             x, y, rot = label.x, label.y + baseline, ""
-        out.append(f'<text class="ref" x="{_f(x)}" y="{_f(y)}" font-size="{_f(label.size)}" '
-                   f'text-anchor="middle"{rot}>{_esc(label.text)}</text></g>')  # fmt: skip
+        out.append(f'<text class="ref" x="{num(x)}" y="{num(y)}" font-size="{num(label.size)}" '
+                   f'text-anchor="middle"{rot}>{esc(label.text)}</text></g>')  # fmt: skip
     return "".join(out)
 
 
@@ -698,9 +652,9 @@ def _page(body: str, *, number: int, total: int, assembly: Assembly, title: str)
         f'<rect x="0" y="0" width="{PAGE_W}" height="{PAGE_H}" class="board-bg"/>{body}'
         f'<line class="rule" x1="{MARGIN}" y1="{PAGE_H - MARGIN - FOOTER_H + 2}" x2="{PAGE_W - MARGIN}" '
         f'y2="{PAGE_H - MARGIN - FOOTER_H + 2}"/>'
-        f'<text x="{MARGIN}" y="{_f(y)}" font-size="2.6" class="head">{_esc(assembly.name)}{_esc(rev)} - assembly</text>'
-        f'<text x="{PAGE_W / 2}" y="{_f(y)}" font-size="2.6" text-anchor="middle">{_esc(title)}</text>'
-        f'<text x="{PAGE_W - MARGIN}" y="{_f(y)}" font-size="2.6" text-anchor="end">page {number} / {total}</text>'
+        f'<text x="{MARGIN}" y="{num(y)}" font-size="2.6" class="head">{esc(assembly.name)}{esc(rev)} - assembly</text>'
+        f'<text x="{PAGE_W / 2}" y="{num(y)}" font-size="2.6" text-anchor="middle">{esc(title)}</text>'
+        f'<text x="{PAGE_W - MARGIN}" y="{num(y)}" font-size="2.6" text-anchor="end">page {number} / {total}</text>'
         "</svg>"
     )  # fmt: skip
 
@@ -717,73 +671,43 @@ def _side_title(side: str) -> tuple[str, str]:
 def _badge(x: float, y: float, text: str, size: float = 3.0) -> tuple[str, float]:
     w = text_width(text, size, bold=True) + 2.4
     return (
-        f'<rect class="badge" x="{_f(x)}" y="{_f(y)}" width="{_f(w)}" height="{_f(size * 1.5)}" rx="0.8"/>'
-        f'<text class="badge-text" x="{_f(x + 1.2)}" y="{_f(y + size * 1.08)}" font-size="{size}">{_esc(text)}</text>',
+        f'<rect class="badge" x="{num(x)}" y="{num(y)}" width="{num(w)}" height="{num(size * 1.5)}" rx="0.8"/>'
+        f'<text class="badge-text" x="{num(x + 1.2)}" y="{num(y + size * 1.08)}" font-size="{size}">{esc(text)}</text>',
         w,
     )
 
 
-def _legend(x: float, y: float, *, step: bool = False) -> str:
+def _legend(x: float, y: float, *, step: bool = False, nets: bool = False) -> str:
     """Mark legend, one row (page mm)."""
     s = 2.4
     items = []
     cx = x
-    items.append(f'<circle class="markdot" cx="{_f(cx + 0.8)}" cy="{_f(y - 0.8)}" r="0.8"/>')
-    items.append(f'<text x="{_f(cx + 2.4)}" y="{_f(y)}" font-size="{s}">pin 1</text>')
+    items.append(f'<circle class="markdot" cx="{num(cx + 0.8)}" cy="{num(y - 0.8)}" r="0.8"/>')
+    items.append(f'<text x="{num(cx + 2.4)}" y="{num(y)}" font-size="{s}">pin 1</text>')
     cx += 2.4 + text_width("pin 1", s) + 4
-    items.append(f'<line class="mark" x1="{_f(cx + 0.8)}" y1="{_f(y - 2.2)}" x2="{_f(cx + 0.8)}" y2="{_f(y + 0.6)}" '
+    items.append(f'<line class="mark" x1="{num(cx + 0.8)}" y1="{num(y - 2.2)}" x2="{num(cx + 0.8)}" y2="{num(y + 0.6)}" '
                  'stroke-width="0.6"/>')  # fmt: skip
-    items.append(f'<text x="{_f(cx + 2.4)}" y="{_f(y)}" font-size="{s}">cathode (K)</text>')
+    items.append(f'<text x="{num(cx + 2.4)}" y="{num(y)}" font-size="{s}">cathode (K)</text>')
     cx += 2.4 + text_width("cathode (K)", s) + 4
-    items.append(f'<path class="mark" d="M{_f(cx)} {_f(y - 0.8)}H{_f(cx + 1.8)}M{_f(cx + 0.9)} {_f(y - 1.7)}'
-                 f'V{_f(y + 0.1)}" stroke-width="0.45"/>')  # fmt: skip
-    items.append(f'<text x="{_f(cx + 2.8)}" y="{_f(y)}" font-size="{s}">+ (polarised capacitor)</text>')
+    items.append(f'<path class="mark" d="M{num(cx)} {num(y - 0.8)}H{num(cx + 1.8)}M{num(cx + 0.9)} {num(y - 1.7)}'
+                 f'V{num(y + 0.1)}" stroke-width="0.45"/>')  # fmt: skip
+    items.append(f'<text x="{num(cx + 2.8)}" y="{num(y)}" font-size="{s}">+ (polarised capacitor)</text>')
     cx += 2.8 + text_width("+ (polarised capacitor)", s) + 4
-    items.append(f'<rect class="markpad" x="{_f(cx)}" y="{_f(y - 1.8)}" width="2.4" height="2"/>')
-    items.append(f'<text x="{_f(cx + 3.2)}" y="{_f(y)}" font-size="{s}">the marked pad</text>')
+    items.append(
+        f'<rect class="markpad{" open" if nets else ""}" x="{num(cx)}" y="{num(y - 1.8)}" width="2.4" height="2"/>'
+    )
+    items.append(f'<text x="{num(cx + 3.2)}" y="{num(y)}" font-size="{s}">the marked pad</text>')
     cx += 3.2 + text_width("the marked pad", s) + 4
     if step:
-        items.append(f'<rect class="legend-hl" x="{_f(cx)}" y="{_f(y - 1.9)}" width="3" height="2.2"/>')
-        items.append(f'<text x="{_f(cx + 3.8)}" y="{_f(y)}" font-size="{s}">this step</text>')
+        items.append(f'<rect class="legend-hl" x="{num(cx)}" y="{num(y - 1.9)}" width="3" height="2.2"/>')
+        items.append(f'<text x="{num(cx + 3.8)}" y="{num(y)}" font-size="{s}">this step</text>')
         cx += 3.8 + text_width("this step", s) + 4
-        items.append(f'<rect class="legend-done" x="{_f(cx)}" y="{_f(y - 1.9)}" width="3" height="2.2"/>')
-        items.append(f'<text x="{_f(cx + 3.8)}" y="{_f(y)}" font-size="{s}">earlier steps</text>')
+        items.append(f'<rect class="legend-done" x="{num(cx)}" y="{num(y - 1.9)}" width="3" height="2.2"/>')
+        items.append(f'<text x="{num(cx + 3.8)}" y="{num(y)}" font-size="{s}">earlier steps</text>')
     return "".join(items)
 
 
-def _wrap(text: str, size: float, width: float, *, bold: bool = False) -> list[str]:
-    """``text`` in lines no wider than ``width`` (mm): broken after spaces / commas / semicolons, a word longer
-    than a line after the character where it stops fitting."""
-
-    def fits(t: str) -> bool:
-        return text_width(t, size, bold=bold) <= width
-
-    lines: list[str] = []
-    for paragraph in text.split("\n"):
-        line = ""
-        for word in re.split(r"(?<=[ ,;-])|(?=\()", paragraph):
-            if line and not fits(line + word.rstrip()):
-                lines.append(line.rstrip())
-                line = word.lstrip()
-            else:
-                line += word
-            while not fits(line.rstrip()) and len(line) > 1:  # one word wider than the column
-                cut = max(i for i in range(1, len(line)) if fits(line[:i]) or i == 1)
-                lines.append(line[:cut])
-                line = line[cut:]
-        lines.append(line.rstrip())
-    return lines or [""]
-
-
-def _text_lines(x: float, y: float, lines: list[str], size: float, cls: str = "", lead: float = 1.3) -> str:
-    c = f' class="{cls}"' if cls else ""
-    return "".join(
-        f'<text{c} x="{_f(x)}" y="{_f(y + i * size * lead)}" font-size="{_f(size)}">{_esc(line)}</text>'
-        for i, line in enumerate(lines)
-    )
-
-
-def _summary_lines(assembly: Assembly) -> list[str]:
+def _summary_lines(assembly: Assembly, *, pdf: bool = True) -> list[str]:
     fitted = [p for p in assembly.parts if p.in_bom and not p.dnp and not p.testpoint]
     per_side = {s: sum(p.side == s for p in fitted) for s in asm.SIDES}
     tht = sum(p.tht for p in fitted)
@@ -798,6 +722,9 @@ def _summary_lines(assembly: Assembly) -> list[str]:
         "Order: " + " -> ".join(order) + "; within a side: fine-pitch / leadless ICs, ICs, small parts, large parts, "
         "connectors",
     ]
+    if pdf and pins.has_nets(assembly):
+        lines.append("Nets: beside each checkbox, as on the drawing: left | right or upper / lower pad (K / A, + / - for "
+                     "polarised parts); pin maps beside their step or, like the net list (what may beep), on the last pages")  # fmt: skip
     if assembly.testpoints:
         lines.append("Not assembled (test points, bare pads): " + ", ".join(p.ref for p in assembly.testpoints))
     if assembly.not_fitted:
@@ -832,9 +759,7 @@ def _table_rows(steps: list[Step], size: float) -> list[tuple[Step, list[list[st
             ", ".join(step.refs),
             step.note,
         ]
-        wrapped = [
-            _wrap(c, size, w - 1.6, bold=i in (0, 2)) for i, (c, w) in enumerate(zip(cells, widths, strict=True))
-        ]
+        wrapped = [wrap(c, size, w - 1.6, bold=i in (0, 2)) for i, (c, w) in enumerate(zip(cells, widths, strict=True))]
         height = max(len(w) for w in wrapped) * size * 1.25 + 1.2
         rows.append((step, wrapped, height))
     return rows
@@ -844,11 +769,11 @@ def _table(rows: list[tuple[Step, list[list[str]], float]], x: float, y: float, 
     total = PAGE_W - 2 * MARGIN
     widths = [w for _, w in TABLE_COLS]
     widths[-1] = total - sum(widths[:-1])
-    out = [f'<rect x="{_f(x)}" y="{_f(y)}" width="{_f(total)}" height="{_f(size * 1.9)}" fill="#e8e8e8"/>']
+    out = [f'<rect x="{num(x)}" y="{num(y)}" width="{num(total)}" height="{num(size * 1.9)}" fill="#e8e8e8"/>']
     cx = x
     for (name, _), w in zip(TABLE_COLS, widths, strict=True):
         out.append(
-            f'<text class="head" x="{_f(cx + 0.8)}" y="{_f(y + size * 1.35)}" font-size="{_f(size)}">{name}</text>'
+            f'<text class="head" x="{num(cx + 0.8)}" y="{num(y + size * 1.35)}" font-size="{num(size)}">{name}</text>'
         )
         cx += w
     y += size * 1.9
@@ -856,10 +781,10 @@ def _table(rows: list[tuple[Step, list[list[str]], float]], x: float, y: float, 
         cx = x
         for i, (lines, w) in enumerate(zip(wrapped, widths, strict=True)):
             cls = "warn" if i == len(widths) - 1 and step.note else ("head" if i in (0, 2) else "")
-            out.append(_text_lines(cx + 0.8, y + size * 1.1, lines, size, cls, lead=1.25))
+            out.append(text_lines(cx + 0.8, y + size * 1.1, lines, size, cls, lead=1.25))
             cx += w
         y += height
-        out.append(f'<line class="rule" x1="{_f(x)}" y1="{_f(y)}" x2="{_f(x + total)}" y2="{_f(y)}"/>')
+        out.append(f'<line class="rule" x1="{num(x)}" y1="{num(y)}" x2="{num(x + total)}" y2="{num(y)}"/>')
     return "".join(out)
 
 
@@ -869,35 +794,35 @@ def title_pages(assembly: Assembly) -> list[tuple[str, str]]:
     rows = _table_rows(assembly.steps, size)
     rev = f"revision {assembly.revision}" if assembly.revision else "revision -"
     head = [
-        f'<text class="head" x="{MARGIN}" y="{MARGIN + 8}" font-size="8">{_esc(assembly.name)}</text>',
-        f'<text x="{_f(MARGIN + text_width(assembly.name, 8, bold=True) + 3)}" y="{MARGIN + 8}" font-size="5" class="muted">'
+        f'<text class="head" x="{MARGIN}" y="{MARGIN + 8}" font-size="8">{esc(assembly.name)}</text>',
+        f'<text x="{num(MARGIN + text_width(assembly.name, 8, bold=True) + 3)}" y="{MARGIN + 8}" font-size="5" class="muted">'
         "assembly drawing - hand soldering</text>",
-        _text_lines(
+        text_lines(
             MARGIN, MARGIN + 15,
             [f"{rev} \u00b7 design date {assembly.date or '-'} \u00b7 board {assembly.width:.1f} x "
              f"{assembly.height:.1f} mm, {assembly.copper_layers} copper layers, {assembly.thickness:g} mm thick"],
             3.2,
         ),
-        _text_lines(MARGIN, MARGIN + 21, _summary_lines(assembly), 2.8, lead=1.35),
+        text_lines(MARGIN, MARGIN + 21, _summary_lines(assembly), 2.8, lead=1.35),
     ]  # fmt: skip
     y = MARGIN + 21 + len(_summary_lines(assembly)) * 2.8 * 1.35
     if assembly.warnings:
         lines = [f"CHECK: {w}" for w in assembly.warnings]
-        head.append(_text_lines(MARGIN, y + 1, lines, 2.8, "warn", lead=1.35))
+        head.append(text_lines(MARGIN, y + 1, lines, 2.8, "warn", lead=1.35))
         y += len(lines) * 2.8 * 1.35 + 1
-    head.append(f'<text class="head" x="{MARGIN}" y="{_f(y + 3)}" font-size="2.8">Marks on the drawings:</text>')
-    head.append(_legend(MARGIN + 38, y + 3))
+    head.append(f'<text class="head" x="{MARGIN}" y="{num(y + 3)}" font-size="2.8">Marks on the drawings:</text>')
+    head.append(_legend(MARGIN + 38, y + 3, nets=pins.has_nets(assembly)))
     hint = "Tick each reference on the step pages when it is soldered."
     if assembly.side_parts("bottom"):
         hint = (
             "Bottom-side drawings are seen from below (board turned over left-right), references stay readable. " + hint
         )
-    head.append(f'<text class="muted" x="{MARGIN}" y="{_f(y + 7.5)}" font-size="2.6">{_esc(hint)}</text>')
+    head.append(f'<text class="muted" x="{MARGIN}" y="{num(y + 7.5)}" font-size="2.6">{esc(hint)}</text>')
     y += 11
     pages: list[tuple[str, str]] = []
     bottom = PAGE_H - MARGIN - FOOTER_H
     body = list(head)
-    body.append(f'<text class="head" x="{MARGIN}" y="{_f(y + 2)}" font-size="3.4">Assembly order</text>')
+    body.append(f'<text class="head" x="{MARGIN}" y="{num(y + 2)}" font-size="3.4">Assembly order</text>')
     y += 4
     chunk: list[tuple[Step, list[list[str]], float]] = []
     start = y
@@ -917,6 +842,7 @@ def title_pages(assembly: Assembly) -> list[tuple[str, str]]:
 
 def overview_page(assembly: Assembly, side: str, base: Base | None) -> tuple[str, str]:
     title, sub = _side_title(side)
+    nets = pins.has_nets(assembly)
     top = MARGIN + 13
     area = (MARGIN + 9, top + 3, PAGE_W - MARGIN - 4, PAGE_H - MARGIN - FOOTER_H - 7)
     view = fit_view(side, assembly.outline, area)
@@ -926,32 +852,40 @@ def overview_page(assembly: Assembly, side: str, base: Base | None) -> tuple[str
     badge, w = _badge(MARGIN, MARGIN, title, 4.0)
     body = [
         badge,
-        f'<text x="{_f(MARGIN + w + 3)}" y="{MARGIN + 4.4}" font-size="3">{_esc(sub)}</text>',
+        f'<text x="{num(MARGIN + w + 3)}" y="{MARGIN + 4.4}" font-size="3">{esc(sub)}</text>',
         f'<text class="muted" x="{MARGIN}" y="{MARGIN + 10.5}" font-size="2.5">{count} parts on this side, '
         f"scale {view.scale:.2f} : 1</text>",
-        _legend(PAGE_W - MARGIN - 150, MARGIN + 10.5),
+        _legend(MARGIN + 60 if nets else PAGE_W - MARGIN - 150, MARGIN + 10.5, nets=nets),
+        pins.net_legend(MARGIN + 170, MARGIN + 10.5) if nets else "",
         drawing.svg,
     ]
     return "".join(body), f"{side} side"
 
 
-def step_panels(assembly: Assembly, base: Base | None) -> list[tuple[str, str]]:
+def step_panels(
+    assembly: Assembly, base: Base | None, map_page: dict[str, int] | None = None, inline: set[str] | None = None
+) -> list[tuple[str, str]]:
     """Two steps per page: the step's parts highlighted on their side (earlier steps filled grey), its data
-    and a checkbox per reference."""
+    and a checkbox per reference with the part's nets and the pin maps that fit beside it.
+    ``map_page``: ref -> page number of a pin map that does not; ``inline`` collects the parts mapped here."""
     pages = []
+    nets = pins.has_nets(assembly)
     panel_h = (PAGE_H - 2 * MARGIN - FOOTER_H - 6) / STEPS_PER_PAGE
     done_by_side: dict[str, set[str]] = {s: set() for s in asm.SIDES}
     total = len(assembly.steps)
     steps = assembly.steps
     for i in range(0, total, STEPS_PER_PAGE):
-        body = [_legend(MARGIN, MARGIN + 2.5, step=True)]
+        body = [_legend(MARGIN, MARGIN + 2.5, step=True, nets=nets)]
+        if nets:
+            body.append(pins.net_legend(MARGIN + 142, MARGIN + 2.5, ties=True))
         for j, step in enumerate(steps[i : i + STEPS_PER_PAGE]):
             y0 = MARGIN + 5 + j * panel_h
-            body.append(_step_panel(assembly, base, step, y0, panel_h, frozenset(done_by_side[step.side]), total))
+            body.append(_step_panel(assembly, base, step, y0, panel_h, frozenset(done_by_side[step.side]), total,
+                                    map_page or {}, inline if inline is not None else set()))  # fmt: skip
             done_by_side[step.side].update(step.refs)
             if j:
                 body.append(
-                    f'<line class="rule" x1="{MARGIN}" y1="{_f(y0 - 1)}" x2="{PAGE_W - MARGIN}" y2="{_f(y0 - 1)}"/>'
+                    f'<line class="rule" x1="{MARGIN}" y1="{num(y0 - 1)}" x2="{PAGE_W - MARGIN}" y2="{num(y0 - 1)}"/>'
                 )
         last = steps[min(i + STEPS_PER_PAGE, total) - 1].number
         pages.append(("".join(body), f"steps {steps[i].number}-{last}" if last != steps[i].number else f"step {last}"))
@@ -959,7 +893,15 @@ def step_panels(assembly: Assembly, base: Base | None) -> list[tuple[str, str]]:
 
 
 def _step_panel(
-    assembly: Assembly, base: Base | None, step: Step, y0: float, h: float, done: frozenset[str], total: int
+    assembly: Assembly,
+    base: Base | None,
+    step: Step,
+    y0: float,
+    h: float,
+    done: frozenset[str],
+    total: int,
+    map_page: dict[str, int],
+    inline: set[str],
 ) -> str:
     min_info = 90.0
     full = (MARGIN + 7, y0 + 3, PAGE_W - MARGIN - min_info - 10, y0 + h - 4)
@@ -972,8 +914,11 @@ def _step_panel(
     drawing = draw_side(assembly, view, base, bounds, highlight=frozenset(step.refs), done=done,
                         label_size=min(3.0, max(2.0, 0.7 * view.scale)), dimensions=False)  # fmt: skip
     x = right + 2
-    out = [drawing.svg, f'<line class="rule" x1="{_f(x - 2)}" y1="{_f(y0)}" x2="{_f(x - 2)}" y2="{_f(y0 + h - 2)}"/>']
-    out.append(f'<text class="head" x="{_f(x)}" y="{_f(y0 + 6)}" font-size="5">Step {step.number}'
+    out = [
+        drawing.svg,
+        f'<line class="rule" x1="{num(x - 2)}" y1="{num(y0)}" x2="{num(x - 2)}" y2="{num(y0 + h - 2)}"/>',
+    ]
+    out.append(f'<text class="head" x="{num(x)}" y="{num(y0 + 6)}" font-size="5">Step {step.number}'
                f'<tspan class="muted" font-size="3"> / {total}</tspan></text>')  # fmt: skip
     side = f"{step.side.upper()} side" + (" (seen from below)" if step.side == "bottom" else "")
     if step.rank >= asm.THT_RANK:
@@ -982,29 +927,62 @@ def _step_panel(
     badge, _ = _badge(x + head_w + 3, y0 + 1.6, side, 2.6)
     out.append(badge)
     y = y0 + 13
-    out.append(_text_lines(x, y, _wrap(step.value, 4.4, info_w - 4, bold=True)[:2], 4.4, "head"))
-    y += 4.4 * 1.3 * min(2, len(_wrap(step.value, 4.4, info_w - 4, bold=True))) + 0.5
+    out.append(text_lines(x, y, wrap(step.value, 4.4, info_w - 4, bold=True)[:2], 4.4, "head"))
+    y += 4.4 * 1.3 * min(2, len(wrap(step.value, 4.4, info_w - 4, bold=True))) + 0.5
     details = [f"package {step.footprint}", f"qty {len(step.refs)} - {step.category}"]
     if step.mpn and step.mpn != step.value:
         details.insert(1, f"MPN {step.mpn}")
     if step.lcsc:
         details.insert(1, f"LCSC {step.lcsc}")
-    lines = [line for d in details for line in _wrap(d, 2.7, info_w - 4)]
-    out.append(_text_lines(x, y, lines, 2.7))
+    lines = [line for d in details for line in wrap(d, 2.7, info_w - 4)]
+    out.append(text_lines(x, y, lines, 2.7))
     y += len(lines) * 2.7 * 1.3 + 1
     if step.note:
-        note = [line for n in step.note.split("; ") for line in _wrap(n, 2.6, info_w - 4)]
-        out.append(_text_lines(x, y, note, 2.6, "warn"))
+        note = [line for n in step.note.split("; ") for line in wrap(n, 2.6, info_w - 4)]
+        out.append(text_lines(x, y, note, 2.6, "warn"))
         y += len(note) * 2.6 * 1.3 + 1
-    col_w = max(max(text_width(r, 2.8) for r in step.refs) + 6, 16.0)
-    cols = max(1, int((info_w - 4) // col_w))
-    for k, ref in enumerate(step.refs):
-        cx, cy = x + (k % cols) * col_w, y + 1 + (k // cols) * 4.6
-        if cy > y0 + h - 2:
+    area = (x, y + 1, x + info_w - 4, y0 + h - 2)
+    boxes, end = _checklist(assembly, step, view, area, map_page)
+    out.append(boxes)
+    maps = [pins.pin_map(assembly, part) for ref in step.refs if pins.needs_map(part := assembly.by_ref[ref])]
+    for scale in (1.0, 0.9, 0.8) if maps else ():
+        packed = pins.pack(maps, (x, end + 1.5, area[2], y0 + h - 1.5), scale)
+        if packed is not None:
+            out.append(packed)
+            inline.update(m.ref for m in maps)
             break
-        out.append(f'<rect class="box" x="{_f(cx)}" y="{_f(cy - 2.6)}" width="3" height="3"/>'
-                   f'<text x="{_f(cx + 4.2)}" y="{_f(cy)}" font-size="2.8">{_esc(ref)}</text>')  # fmt: skip
     return "".join(out)
+
+
+def _checklist(assembly: Assembly, step: Step, view: View, area: Box, map_page: dict[str, int]) -> tuple[str, float]:
+    """A checkbox per reference in columns, with the nets of its pads (or the page of its pin map) beside it; the
+    text shrinks, then the nets are dropped, until every reference fits into ``area``. Returns the
+    drawing and where it ends (y)."""
+    x, y, right, bottom = area
+    by_ref = assembly.by_ref
+    notes = {
+        ref: f"pins: page {map_page[ref]}" if ref in map_page else pins.two_pin_nets(assembly, by_ref[ref], view)
+        for ref in step.refs
+    }
+    for size, shown in ((2.8, notes), (2.4, notes), (2.0, notes), (1.7, notes), (2.8, {}), (2.0, {}), (1.5, {})):
+        ref_w = max(text_width(r, size, bold=bool(shown)) for r in step.refs) + size * 1.5
+        note_w = max((text_width(shown.get(r, ""), size * 0.9) for r in step.refs), default=0.0)
+        col_w = max(ref_w + (note_w + size * 0.7 if note_w else 0) + size * 1.2, 16.0)
+        cols = max(1, int((right - x + size * 1.2) // col_w))
+        rows = math.ceil(len(step.refs) / cols)
+        if y + (rows - 1) * size * 1.64 <= bottom and col_w <= right - x + size * 1.2:
+            break
+    out = []
+    for k, ref in enumerate(step.refs):
+        cx, cy = x + (k % cols) * col_w, y + (k // cols) * size * 1.64
+        cls = ' class="head"' if shown else ""
+        out.append(f'<rect class="box" x="{num(cx)}" y="{num(cy - size * 0.93)}" width="{num(size * 1.07)}" '
+                   f'height="{num(size * 1.07)}"/>'
+                   f'<text{cls} x="{num(cx + size * 1.5)}" y="{num(cy)}" font-size="{num(size)}">{esc(ref)}</text>')  # fmt: skip
+        if shown.get(ref):
+            out.append(f'<text x="{num(cx + ref_w + size * 0.7)}" y="{num(cy)}" font-size="{num(size * 0.9)}">'
+                       f'{esc(shown[ref])}</text>')  # fmt: skip
+    return "".join(out), y + (rows - 1) * size * 1.64 + size * 0.3
 
 
 def pdf_pages(assembly: Assembly, base: Base | None) -> list[str]:
@@ -1012,7 +990,12 @@ def pdf_pages(assembly: Assembly, base: Base | None) -> list[str]:
     pages = title_pages(assembly)
     side_order = list(dict.fromkeys([s.side for s in assembly.steps] + list(asm.SIDES)))
     pages += [overview_page(assembly, side, base) for side in side_order if assembly.side_parts(side)]
-    pages += step_panels(assembly, base)
+    inline: set[str] = set()
+    step_panels(assembly, base, inline=inline)  # which maps fit beside their step; the others get pages at the end
+    maps, map_index = pins.pin_map_pages(assembly, frozenset(inline))
+    first_map = len(pages) + math.ceil(len(assembly.steps) / STEPS_PER_PAGE) + 1
+    pages += step_panels(assembly, base, {ref: first_map + i for ref, i in map_index.items()})
+    pages += maps + pins.net_pages(assembly)
     total = len(pages)
     return [
         _page(body, number=i, total=total, assembly=assembly, title=title) for i, (body, title) in enumerate(pages, 1)
@@ -1044,13 +1027,24 @@ def write_pdf(assembly: Assembly, base: Base | None, target: Path, work_dir: Pat
 # --- HTML --------------------------------------------------------------------------
 
 
+def _html_maps(assembly: Assembly) -> str:
+    out = []
+    for part in assembly.parts:
+        if pins.needs_map(part):
+            m = pins.pin_map(assembly, part, interactive=True)
+            out.append(f'<svg class="pinmap" data-map="{esc(part.ref)}" viewBox="-1 -1 {num(m.width + 2)} '
+                       f'{num(m.height + 2)}" style="max-width:{num(min(m.width, 90) * 6)}px" '
+                       f'xmlns="http://www.w3.org/2000/svg">{m.svg}</svg>')  # fmt: skip
+    return "".join(out)
+
+
 def _html_view(assembly: Assembly, side: str, base: Base | None) -> str:
     w, h = 270.0, 270.0 * assembly.height / assembly.width + 16
     area = (9.0, 3.0, w - 4, h - 7)
     view = fit_view(side, assembly.outline, area)
     drawing = draw_side(assembly, view, base, (0, 0, w, h), interactive=True, paper="var(--paper)")
     return (
-        f'<svg class="board" data-side="{side}" viewBox="0 0 {_f(w)} {_f(h)}" xmlns="http://www.w3.org/2000/svg" '
+        f'<svg class="board" data-side="{side}" viewBox="0 0 {num(w)} {num(h)}" xmlns="http://www.w3.org/2000/svg" '
         f'role="img" aria-label="{side} side">{drawing.svg}</svg>'
     )
 
@@ -1059,7 +1053,7 @@ def render_html(assembly: Assembly, base: Base | None) -> str:
     """The interactive assembly page: one self-contained HTML file (no network)."""
     parts = {
         p.ref: {"value": p.value, "footprint": p.footprint, "side": p.side, "note": p.note, "mpn": p.mpn,
-                "lcsc": p.lcsc}
+                "lcsc": p.lcsc, "pads": [[pad.number, pad.name, pad.net] for pad in p.pads if pad.number]}
         for p in assembly.parts
     }  # fmt: skip
     steps = [
@@ -1072,15 +1066,20 @@ def render_html(assembly: Assembly, base: Base | None) -> str:
         "revision": assembly.revision,
         "parts": parts,
         "steps": steps,
-        "summary": _summary_lines(assembly),
+        "summary": _summary_lines(assembly, pdf=False),
         "warnings": assembly.warnings,
-    }
+        "nets": {net: {"kind": assembly.net_kind(net), "pads": pins.pad_list(pads), "count": len(pads)}
+                 for net, pads in assembly.nets.items()},
+        "netOrder": list(assembly.nets),
+        "beeps": pins.beeps_to(assembly),
+    }  # fmt: skip
     views = "".join(_html_view(assembly, side, base) for side in asm.SIDES if assembly.side_parts(side))
     rev = f" rev {assembly.revision}" if assembly.revision else ""
     payload = json.dumps(data, ensure_ascii=False, sort_keys=True).replace("</", "<\\/")
     return (
-        HTML_TEMPLATE.replace("__TITLE__", _esc(f"{assembly.name}{rev} assembly"))
+        HTML_TEMPLATE.replace("__TITLE__", esc(f"{assembly.name}{rev} assembly"))
         .replace("__VIEWS__", views)
+        .replace("__MAPS__", _html_maps(assembly))
         .replace("__DATA__", payload)
         .replace("__FONT__", FONT)
     )
@@ -1095,10 +1094,10 @@ HTML_TEMPLATE = """<!doctype html>
 <style>
 :root { --paper: #ffffff; --ink: #161616; --muted: #666; --line: #d6d6d6; --pad: #b9b9b9; --edge: #222;
   --body: #8c8c8c; --hl: #ffb300; --hl-line: #c25e00; --done: #d9d9d9; --mark: #d0021b; --row: #fff6dc;
-  --chip: #f0f0f0; --ok: #1d7a35; color-scheme: light dark; }
+  --chip: #f0f0f0; --ok: #1d7a35; --gnd: #1c57b8; --supply: #9c36b5; --probe: #00a884; color-scheme: light dark; }
 @media (prefers-color-scheme: dark) { :root { --paper: #15171a; --ink: #e8e8e8; --muted: #9a9a9a; --line: #33373c;
   --pad: #5b6066; --edge: #d8d8d8; --body: #80868d; --hl: #ffb300; --hl-line: #ffcf5a; --done: #3a3e44;
-  --mark: #ff4d5e; --row: #3a3220; --chip: #25292e; --ok: #4cc26d; } }
+  --mark: #ff4d5e; --row: #3a3220; --chip: #25292e; --ok: #4cc26d; --gnd: #5b97f5; --supply: #cc7ae0; --probe: #19e0b0; } }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--paper); color: var(--ink); font: 14px/1.4 __FONT__; }
 header { padding: 10px 16px; border-bottom: 1px solid var(--line); }
@@ -1106,7 +1105,36 @@ header h1 { font-size: 19px; margin: 0 0 2px; }
 header p { margin: 2px 0; color: var(--muted); font-size: 13px; }
 .warn { color: var(--mark); }
 main { display: grid; grid-template-columns: minmax(320px, 430px) 1fr; height: calc(100vh - 92px); }
-@media (max-width: 860px) { main { grid-template-columns: 1fr; height: auto; } #list { max-height: 50vh; } }
+main.nets { grid-template-columns: minmax(300px, 380px) 1fr minmax(280px, 360px); }
+#nets { overflow: auto; border-left: 1px solid var(--line); padding: 8px 12px; font-size: 13px; }
+#nets h2 { font-size: 14px; margin: 12px 0 4px; } #nets h2:first-child { margin-top: 0; }
+#nets p { margin: 3px 0; } #nets .muted { color: var(--muted); }
+#nets input { font: inherit; width: 100%; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px;
+  background: var(--paper); color: var(--ink); }
+.netbtn { font: inherit; font-weight: bold; margin: 2px 4px 2px 0; padding: 1px 8px; border: 1px solid var(--line);
+  border-radius: 4px; background: var(--chip); color: var(--ink); cursor: pointer; }
+.netbtn.gnd { color: var(--gnd); } .netbtn.supply { color: var(--supply); }
+.netbtn.on { outline: 2px solid var(--probe); }
+#verdict { padding: 6px 8px; border-radius: 4px; background: var(--chip); border-left: 4px solid var(--line); }
+#verdict.same { border-color: var(--ok); } #verdict.via { border-color: var(--hl); }
+#verdict.short { border-color: var(--mark); }
+svg.pinmap { width: 100%; height: auto; display: none; } svg.pinmap.on { display: block; }
+.np { stroke: none; cursor: pointer; } .np.gnd { fill: var(--gnd); } .np.supply { fill: var(--supply); }
+.np.signal { fill: var(--pad); }
+.np.nc { fill: var(--paper); stroke: var(--muted); stroke-width: 0.15; stroke-dasharray: 0.4 0.3; }
+.np.neton { stroke: var(--probe); stroke-width: 0.7; stroke-dasharray: none; }
+.np.signal.neton { fill: var(--probe); }
+.np.probe { stroke: var(--ink); stroke-width: 0.7; stroke-dasharray: none; }
+.net { font-weight: bold; } .net.gnd { fill: var(--gnd); } .net.supply { fill: var(--supply); }
+.net.nc { fill: var(--muted); font-weight: normal; font-style: italic; }
+.tie { stroke: var(--ok); stroke-width: 0.8; stroke-linecap: round; pointer-events: none; }
+.pinline { stroke: var(--muted); stroke-width: 0.12; fill: none; pointer-events: none; }
+.mapbody { fill: transparent; stroke: var(--body); stroke-width: 0.16; }
+.pinmap .markdot { pointer-events: none; } .pinmap .muted { fill: var(--muted); } .head { font-weight: bold; }
+@media (max-width: 1250px) { main.nets { grid-template-columns: minmax(280px, 340px) 1fr; }
+  #nets { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line); }
+  main.nets { height: auto; } #list { max-height: calc(100vh - 100px); } }
+@media (max-width: 860px) { main, main.nets { grid-template-columns: 1fr; height: auto; } #list { max-height: 50vh; } }
 #list { overflow: auto; border-right: 1px solid var(--line); }
 #views { overflow: auto; padding: 8px 12px; }
 .tabs { display: flex; gap: 6px; margin-bottom: 6px; align-items: center; flex-wrap: wrap; }
@@ -1126,7 +1154,8 @@ svg text { font-family: __FONT__; fill: var(--ink); }
 .part:hover .body { stroke: var(--hl-line); stroke-width: 0.4; }
 .part.done .body { fill: var(--done); }
 .part.hl .body { fill: var(--hl); fill-opacity: 0.6; stroke: var(--hl-line); stroke-width: 0.45; }
-.markpad { fill: var(--mark); fill-opacity: 0.75; }
+.markpad { fill: var(--mark); fill-opacity: 0.75; pointer-events: none; }
+.markpad.open { fill: none; stroke: var(--mark); stroke-width: 0.35; }
 .mark { stroke: var(--mark); fill: none; stroke-linecap: round; }
 .markdot { fill: var(--mark); }
 .ref { font-weight: bold; paint-order: stroke; stroke: var(--paper); stroke-width: 0.35; stroke-linejoin: round;
@@ -1162,6 +1191,20 @@ svg text { font-family: __FONT__; fill: var(--ink); }
 <div class="tabs"><button data-side="top">Top</button><button data-side="bottom">Bottom (seen from below)</button>
 <span class="hint" id="hint"></span><span class="progress" id="progress"></span></div>
 __VIEWS__
+</div>
+<div id="nets" hidden>
+<h2>Should this beep?</h2>
+<p class="muted">Click two pads (drawing or pin map) to compare them.</p>
+<p id="verdict">-</p>
+<h2>Net</h2>
+<div id="railbtns"></div>
+<input id="netfind" list="netnames" placeholder="find a net, e.g. GND" aria-label="find a net">
+<datalist id="netnames"></datalist>
+<div id="netinfo"></div>
+<h2>Pins <span class="muted" id="pinref"></span></h2>
+<p class="muted" id="pinhint">Click a part or a step. Green bar: same net, a solder bridge there is no short.</p>
+<div id="pintext"></div>
+__MAPS__
 </div>
 </main>
 <div id="tip"></div>
@@ -1199,7 +1242,7 @@ __VIEWS__
       box.addEventListener("change", function () { if (box.checked) checked[r] = 1; else delete checked[r];
         save(); refresh(); });
       lab.appendChild(box); lab.appendChild(document.createTextNode(r));
-      lab.addEventListener("mouseenter", function () { hoverRef(r, true); });
+      lab.addEventListener("mouseenter", function () { hoverRef(r, true); showPins(r); });
       lab.addEventListener("mouseleave", function () { hoverRef(r, false); });
       chips[r] = lab; refs.appendChild(lab);
     });
@@ -1211,6 +1254,73 @@ __VIEWS__
   Object.keys(D.parts).forEach(function (r) { if (!stepOf[r]) extra.push(r); });
   if (extra.length) list.appendChild(el("div", "extra", "Not assembled: " + extra.join(", ")));
   var current = null;
+  // --- nets: which pads belong together, and whether a beep between two pads is a short
+  var hasNets = D.netOrder.length > 0, padEls = document.querySelectorAll(".np"), probes = [], netOn = null;
+  function padText(pin) {
+    var i = pin.indexOf("."), r = pin.slice(0, i), n = pin.slice(i + 1), found = "";
+    ((D.parts[r] || {}).pads || []).forEach(function (p) { if (p[0] === n && p[1]) found = " (" + p[1] + ")"; });
+    return r + " pad " + n + found;
+  }
+  function selectNet(net) {
+    netOn = net;
+    padEls.forEach(function (e) { e.classList.toggle("neton", !!net && e.dataset.net === net); });
+    document.querySelectorAll(".netbtn").forEach(function (b) { b.classList.toggle("on", b.dataset.net === net); });
+    var box = document.getElementById("netinfo"), info = D.nets[net]; box.textContent = "";
+    if (!info) return;
+    box.appendChild(el("p", "", net + ": " + info.count + (info.count === 1 ? " pad" : " pads") + ", " +
+      (info.kind === "gnd" ? "ground" : info.kind)));
+    box.appendChild(el("p", "muted", info.pads));
+    (D.beeps[net] || []).forEach(function (b) {
+      box.appendChild(el("p", "", "beeps too, no short: " + b[0] + " (via " + b[1] + ")")); });
+  }
+  function verdict() {
+    var v = document.getElementById("verdict"), a = probes[0], b = probes[1];
+    v.className = "";
+    if (!a) { v.textContent = "-"; return; }
+    function name(p) { return padText(p.pin) + ": " + (p.net || "not connected"); }
+    if (!b) { v.textContent = name(a) + " - now the second pad"; return; }
+    var text = name(a) + "  \u2194  " + name(b) + ". ", via = null;
+    if (a.pin === b.pin) { v.className = "same"; v.textContent = text + "Same pin."; return; }
+    if (a.net && a.net === b.net) { v.className = "same"; v.textContent = text + "Same net: a beep is correct."; return; }
+    (D.beeps[a.net] || []).forEach(function (x) { if (x[0] === b.net) via = x[1]; });
+    if (via) { v.className = "via"; v.textContent = text + "Different nets, but joined by " + via +
+      " (low ohm): a beep is normal once it is soldered; before that it is a short."; return; }
+    v.className = "short"; v.textContent = text + "Different nets: a steady beep is a short.";
+  }
+  function probe(e) {
+    if (probes.length === 2) probes = [];
+    probes.push({ pin: e.dataset.pin, net: e.dataset.net });
+    padEls.forEach(function (p) {
+      p.classList.toggle("probe", probes.some(function (q) { return q.pin === p.dataset.pin; })); });
+    selectNet(e.dataset.net); verdict();
+  }
+  function showPins(r) {
+    if (!hasNets || !D.parts[r]) return;
+    var mapped = false, box = document.getElementById("pintext"); box.textContent = "";
+    document.querySelectorAll("svg.pinmap").forEach(function (m) {
+      var on = m.dataset.map === r; m.classList.toggle("on", on); mapped = mapped || on; });
+    document.getElementById("pinref").textContent = r;
+    if (!mapped) D.parts[r].pads.forEach(function (p) {
+      box.appendChild(el("p", "", "pad " + p[0] + (p[1] ? " (" + p[1] + ")" : "") + ": " + (p[2] || "not connected"))); });
+  }
+  if (hasNets) {
+    document.querySelector("main").classList.add("nets");
+    document.getElementById("nets").hidden = false;
+    D.netOrder.forEach(function (net) {
+      var o = el("option"); o.value = net; document.getElementById("netnames").appendChild(o);
+      if (D.nets[net].kind === "signal") return;
+      var b = el("button", "netbtn " + D.nets[net].kind, net); b.dataset.net = net;
+      b.addEventListener("click", function () { selectNet(netOn === net ? null : net); });
+      document.getElementById("railbtns").appendChild(b);
+    });
+    document.getElementById("netfind").addEventListener("input", function (ev) {
+      var want = ev.target.value.toLowerCase();
+      D.netOrder.forEach(function (net) { if (net.toLowerCase() === want) selectNet(net); });
+    });
+    padEls.forEach(function (e) {
+      e.addEventListener("click", function () { probe(e); });
+    });
+  }
   function show(side) {
     document.querySelectorAll("svg.board").forEach(function (s) { s.classList.toggle("on", s.dataset.side === side); });
     document.querySelectorAll(".tabs button").forEach(function (b) { b.classList.toggle("on", b.dataset.side === side); });
@@ -1224,7 +1334,7 @@ __VIEWS__
     document.querySelectorAll(".hl").forEach(function (e) { e.classList.remove("hl"); });
     var s = D.steps[n - 1]; if (!s) return;
     s.refs.forEach(function (r) { partEls(r).forEach(function (e) { e.classList.add("hl"); }); });
-    show(s.side);
+    show(s.side); showPins(s.refs[0]);
   }
   function refresh() {
     var done = 0, total = 0;
@@ -1243,17 +1353,24 @@ __VIEWS__
   }
   document.querySelectorAll("svg.board .part").forEach(function (g) {
     var r = g.dataset.ref, p = D.parts[r];
-    g.addEventListener("mouseenter", function () {
-      hoverRef(r, true);
+    function tipText(pad) {
       var s = stepOf[r];
-      tip.textContent = r + ": " + (p ? p.value + " \\u00b7 " + p.footprint : "") + (s ? " \\u00b7 step " + s.n : " \\u00b7 not assembled") +
+      tip.textContent = (pad ? padText(pad.dataset.pin) + " = " + (pad.dataset.net || "not connected") + " \u00b7 " : "") + r + ": " + (p ? p.value + " \\u00b7 " + p.footprint : "") + (s ? " \\u00b7 step " + s.n : " \\u00b7 not assembled") +
         (p && p.note ? " \\u00b7 " + p.note : "");
+    }
+    g.querySelectorAll(".np").forEach(function (e) {
+      e.addEventListener("mouseenter", function () { tipText(e); });
+      e.addEventListener("mouseleave", function () { tipText(null); });
+    });
+    g.addEventListener("mouseenter", function () {
+      hoverRef(r, true); tipText(null);
+      var s = stepOf[r];
       tip.style.display = "block";
       if (s && rows[s.n]) rows[s.n].scrollIntoView({block: "nearest"});
     });
     g.addEventListener("mousemove", function (ev) { tip.style.left = (ev.clientX + 14) + "px"; tip.style.top = (ev.clientY + 12) + "px"; });
     g.addEventListener("mouseleave", function () { hoverRef(r, false); tip.style.display = "none"; });
-    g.addEventListener("click", function () { var s = stepOf[r]; if (s) { select(s.n); rows[s.n].scrollIntoView({block: "center"}); } });
+    g.addEventListener("click", function () { var s = stepOf[r]; if (s) { select(s.n); rows[s.n].scrollIntoView({block: "center"}); } showPins(r); });
   });
   document.querySelectorAll(".tabs button").forEach(function (b) { b.addEventListener("click", function () { show(b.dataset.side); }); });
   refresh();
@@ -1266,11 +1383,17 @@ __VIEWS__
 
 
 def write(
-    pcb: Path, out_dir: Path, work_dir: Path, *, circuit_json: Path | None = None, bom_csv: Path | None = None
+    pcb: Path,
+    out_dir: Path,
+    work_dir: Path,
+    *,
+    circuit_json: Path | None = None,
+    bom_csv: Path | None = None,
+    rails: Iterable[str] = (),
 ) -> list[Path]:
     """``<stem>-assembly.pdf`` and ``<stem>-assembly.html`` of the board ``pcb`` into ``out_dir``
-    (page SVGs in ``work_dir``)."""
-    assembly = asm.collect(pcb, pcb.with_suffix(".kicad_sch"), circuit_json=circuit_json, bom_csv=bom_csv)
+    (page SVGs in ``work_dir``); ``rails``: supply nets from ``intent.toml``."""
+    assembly = asm.collect(pcb, pcb.with_suffix(".kicad_sch"), circuit_json=circuit_json, bom_csv=bom_csv, rails=rails)
     base = kicad_base(pcb)
     out_dir.mkdir(parents=True, exist_ok=True)
     pdf = write_pdf(assembly, base, out_dir / f"{pcb.stem}-assembly.pdf", work_dir)

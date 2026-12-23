@@ -619,8 +619,8 @@ the checked `out/<board>/kicad/<board>.kicad_pcb`:
 
 | File | Content |
 |------|---------|
-| `<board>-assembly.pdf` | A4 landscape. Title page(s): board, revision (silkscreen `rev X`, else the title block), design date, size, copper layers, thickness, part counts, the side order, test points / DNP parts (not steps), `CHECK:` lines for parts whose polarity is unknown, the mark legend and the assembly order table (step, side, value, package, qty, references, note). One overall drawing per side (scaled to fill the page, board dimensions, mounting holes, every part labelled and marked). Then two assembly steps per page: the step's parts highlighted on their side (small parts of a step with up to 6 parts ringed), earlier steps of that side filled grey, the step data (value, package, LCSC, MPN, category, polarity / handling notes) and a checkbox per reference |
-| `<board>-assembly.html` | one self-contained file (inline SVG, CSS, JS; no network): steps grouped by side in assembly order with a checkbox per reference (kept in `localStorage`, key `vibepcb-assembly:<board>:<rev>`, every access in try/catch), top / bottom view; click a step -> its parts highlight and its side shows, hover a part -> tooltip and its step, click a part -> its step; light / dark via `prefers-color-scheme` |
+| `<board>-assembly.pdf` | A4 landscape. Title page(s): board, revision (silkscreen `rev X`, else the title block), design date, size, copper layers, thickness, part counts, the side order, test points / DNP parts (not steps), `CHECK:` lines for parts whose polarity is unknown, the mark legend and the assembly order table (step, side, value, package, qty, references, note). One overall drawing per side (scaled to fill the page, board dimensions, mounting holes, every part labelled and marked). Then two assembly steps per page: the step's parts highlighted on their side (small parts of a step with up to 6 parts ringed), earlier steps of that side filled grey, the step data (value, package, LCSC, MPN, category, polarity / handling notes) and a checkbox per reference with its nets (`left \| right` / `upper / lower` pad as drawn, `K / A`, `+ / -`); parts with 3+ pins get a **pin map** (enlarged, every pad with number, pin name, net) beside the step or on the pages after the steps. Last: the **net list** (pads per net, and which other nets beep through a low-ohm part) |
+| `<board>-assembly.html` | one self-contained file (inline SVG, CSS, JS; no network): steps grouped by side in assembly order with a checkbox per reference (kept in `localStorage`, key `vibepcb-assembly:<board>:<rev>`, every access in try/catch), top / bottom view; click a step -> its parts highlight and its side shows, hover a part -> tooltip and its step, click a part -> its step and pin map; nets: highlight a net on both sides and in the pin map, click two pads -> same net / joined by a low-ohm part / short; light / dark via `prefers-color-scheme` |
 
 - **Data** (`assembly.collect`): footprints, pads (rotated rectangles in board mm) and courtyards (the part
   outline; the pad extent + 0.25 mm without one) parsed with `core.sexpr`. Value / footprint / LCSC / MPN from
@@ -634,6 +634,11 @@ the checked `out/<board>/kicad/<board>.kicad_pcb`:
   names, or the circuit JSON for capacitors with `are_pins_interchangeable: false`. Every other part with 3+ pads
   and exactly one pad `1` / `A1` gets a pin-1 dot (not switches). Drawn: the marked pad filled red plus a dot
   (outside pin 1, away from the part centre), a bar (outside the cathode pad, across the pad axis) or a `+`.
+- **Pins and nets** (`output/assembly_pins.py`; pads carry `name` / `net`): GND pads blue, supply pads purple
+  (`testpoints.rail_nets` + the rails of `intent.toml`), unconnected ones dashed. `assembly.bridges`: neighbouring pads
+  (gap <= 0.8 mm, no other net between) on the same net, a green bar = a solder bridge there is no short.
+  `Assembly.low_ohm_links`: nets joined by L / FB / F / JP parts or a resistor <= 10 ohm, where a continuity beep is no
+  short. Through-hole pin maps are seen from the solder side. A board without nets (`pcb guide`) gets none of this.
 - **Order** (`assembly.assembly_order`): SMD before through-hole; the side with the fine-pitch / leadless ICs first
   (else the side with more SMD parts); within a side by rank: fine-pitch (pitch <= 0.65 mm) or leadless (a pad
   inside the pad field: exposed pad, QFN, LGA) ICs, other ICs (5+ pads), small parts (courtyard <= 15 mm2:

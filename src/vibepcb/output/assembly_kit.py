@@ -62,6 +62,7 @@ from typing import TYPE_CHECKING, Any
 from vibepcb.core import proc, sexpr
 from vibepcb.output import assembly as asm
 from vibepcb.output import assembly_draw as draw
+from vibepcb.output import assembly_svg as prim
 from vibepcb.output import images, packages
 
 if TYPE_CHECKING:
@@ -797,13 +798,13 @@ def _tile(kit: Kit, part: Part, x: float, y: float, *, overlay: bool) -> str:
     cx, cy = (part.box[0] + part.box[2]) / 2, (part.box[1] + part.box[3]) / 2
     span = max(TILE_SPAN, part.box[2] - part.box[0] + 3, part.box[3] - part.box[1] + 3)
     scale = (TILE - 8) / span
-    probe = draw.View(part.side, scale, a.outline, 0.0, 0.0)
+    probe = prim.View(part.side, scale, a.outline, 0.0, 0.0)
     px, py = probe.page(cx, cy)
-    view = draw.View(part.side, scale, a.outline, TILE / 2 - px, (TILE - 8) / 2 - py)
+    view = prim.View(part.side, scale, a.outline, TILE / 2 - px, (TILE - 8) / 2 - py)
     body = [draw._base_svg(kit.base, a, view, paper="#fff")]
     if overlay:
         mark, _ = draw._mark_svg(part, view, size=3.0)
-        body.append(f'<g class="part hl">{draw._poly((view.page(u, v) for u, v in part.outline), "body")}{mark}</g>')
+        body.append(f'<g class="part hl">{prim.poly((view.page(u, v) for u, v in part.outline), "body")}{mark}</g>')
     caption = f"{part.ref} {part.side}" + (f" - {part.mark.kind} pad {part.mark.pad}" if overlay and part.mark else "")
     sub = part.mark.source if overlay and part.mark else "picture only"
     return (f'<svg x="{x}" y="{y}" width="{TILE}" height="{TILE}" viewBox="0 0 {TILE} {TILE}" overflow="hidden">'
@@ -827,7 +828,7 @@ def check_images(kit: Kit, refs: list[str] | None = None) -> list[Path]:
         if not a.side_parts(side):
             continue
         svg, _ = draw.overview_page(a, side, kit.base)
-        written.append(_png(_svg(draw.PAGE_W, draw.PAGE_H, svg), out / f"side-{side}.png", 2400))
+        written.append(_png(_svg(prim.PAGE_W, prim.PAGE_H, svg), out / f"side-{side}.png", 2400))
     marked = [p for p in a.parts if p.mark is not None and (refs is None or p.ref in refs)]
     per_sheet = 8  # 4 rows x 2 tiles
     for n in range(0, len(marked), per_sheet):
@@ -862,9 +863,9 @@ def grid_image(kit: Kit, side: str, area: tuple[float, float, float, float] | No
     w = 270.0
     scale = w / (box[2] - box[0])
     h = (box[3] - box[1]) * scale
-    view = draw.View(side, scale, a.outline, 0, 0)
+    view = prim.View(side, scale, a.outline, 0, 0)
     vx, vy = view.page(box[2] if view.mirrored else box[0], box[1])
-    view = draw.View(side, scale, a.outline, -vx + 15, -vy + 10)
+    view = prim.View(side, scale, a.outline, -vx + 15, -vy + 10)
     body = [draw._base_svg(kit.base, a, view, paper="#fff")]
     labels = []
     major = 5 * step
